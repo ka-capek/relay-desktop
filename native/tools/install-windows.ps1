@@ -28,7 +28,22 @@ if (!(Test-Path -LiteralPath $vswhere)) {
 }
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'An x64 Visual Studio C++ toolchain and Windows SDK are required.' }
-& (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+# MSVC 14.50+ (Visual Studio 2026) STL refuses Clang older than 22 (STL1000),
+# so with LLVM 20 select the newest installed VS 2022 (14.4x) toolset.
+$devCmdArguments = '-arch=amd64 -host_arch=amd64'
+$msvcRoot = Join-Path $vs 'VC/Tools/MSVC'
+$toolsets = @(Get-ChildItem -LiteralPath $msvcRoot -Directory -ErrorAction SilentlyContinue |
+    ForEach-Object { try { [version]$_.Name } catch { $null } } | Where-Object { $_ } | Sort-Object -Descending)
+if ($toolsets.Count -gt 0 -and $toolsets[0] -ge [version]'14.50') {
+    $compatible = @($toolsets | Where-Object { $_.Major -eq 14 -and $_.Minor -ge 40 -and $_.Minor -lt 50 })
+    if ($compatible.Count -eq 0) {
+        throw 'Visual Studio 2026 needs the "MSVC v143 - VS 2022 C++ x64/x86 build tools (v14.4x)" component for LLVM 20. Add it in the Visual Studio Installer.'
+    }
+    $devCmdArguments += " -vcvars_ver=$($compatible[0])"
+}
+# Launch-VsDevShell.ps1 cannot pass -vcvars_ver; Enter-VsDevShell can.
+Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments $devCmdArguments
 if (!(Get-Command python -ErrorAction SilentlyContinue)) {
     throw 'Install Python 3.12 and add it to PATH, then run this installer again.'
 }
