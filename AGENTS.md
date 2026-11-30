@@ -125,6 +125,9 @@ settings unless the user explicitly authorizes the remote write.
 - CMake 3.30+ with Ninja and checked-in platform presets
 - Upstream LLVM 20 `clang++` for the presets: Homebrew `llvm@20` on macOS,
   `%ProgramFiles%/LLVM` on Windows with an x64 Visual Studio developer environment.
+  MSVC 14.50+ (Visual Studio 2026) refuses Clang older than 22 (STL1000), so CI
+  pins `toolset: 14.44` in `msvc-dev-cmd` and `install-windows.ps1` selects the
+  newest installed 14.4x toolset when the default is 14.50 or newer.
   Windows uses the MSVC target, Microsoft `link.exe`, and dynamic CRT matching
   Qt's MSVC binaries. LLVM 20's implicit linker produced invalid namespace-qualified
   UAC attributes in the merged Qt manifest, preventing process startup;

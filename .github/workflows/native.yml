@@ -88,6 +88,10 @@ jobs:
         if: runner.os == 'Windows'
         with:
           arch: x64
+          # windows-2025 moved to Visual Studio 2026, whose MSVC 14.52 STL
+          # refuses Clang older than 22 (STL1000). The image still ships the
+          # VS 2022 toolset, which accepts the pinned LLVM 20.
+          toolset: '14.44'
       # clang++ uses the MSVC target, SDK, STL, and dynamic CRT, matching
       # the official Qt MSVC binaries; it does not use the MinGW ABI.
       # windows-2025 currently includes upstream LLVM 20.1.8.

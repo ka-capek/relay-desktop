@@ -95,6 +95,8 @@ From an existing checkout, run in x64 PowerShell:
 Prerequisites: Visual Studio C++ Build Tools with the Desktop development with
 C++ workload and x64 Windows SDK, LLVM 20, Python 3.12 on PATH, Git, GitHub CLI,
 and 7-Zip. The script selects the Visual Studio developer environment itself.
+With Visual Studio 2026 it needs the VS 2022 toolset component (MSVC v143,
+14.4x): the 14.50+ standard library refuses Clang older than 22.
 Use `-QtDir C:/Qt/6.11.1/msvc2022_64` to reuse an SDK, or it downloads the pinned
 Qt version into a user cache. Build tools are isolated in that cache.
 
