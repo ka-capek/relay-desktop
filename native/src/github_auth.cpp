@@ -189,7 +189,7 @@ void GitHubAuth::login(const std::function<void(const GitHubLoginProgress&)>& on
     const auto latest = cleanOutput(QString::fromUtf8(process.readAllStandardOutput()) +
                                     QString::fromUtf8(process.readAllStandardError()));
     if (!latest.isEmpty()) {
-      combined = (combined + u'\n' + latest).last(4000);
+      combined = (combined + u'\n' + latest).right(4000);  // last(n) requires n <= size()
       if (onProgress) onProgress(loginProgressFromOutput(combined, latest));
     }
   }

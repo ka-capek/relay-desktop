@@ -4,7 +4,10 @@
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <atomic>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 
 class GitHubAuthTest final : public QObject {
   Q_OBJECT
@@ -48,6 +51,46 @@ class GitHubAuthTest final : public QObject {
         QStringLiteral("Copy code ABCD-1234"), QStringLiteral("1234"));
     QCOMPARE(progress.code, QStringLiteral("ABCD-1234"));
     QCOMPARE(progress.verificationUrl, QStringLiteral("https://github.com/login/device"));
+  }
+
+  void loginReportsTheDeviceCodeWhileGitHubCliWaits() {
+#ifdef Q_OS_WIN
+    QSKIP("Uses a POSIX shell script as a GitHub CLI fixture.");
+#else
+    QTemporaryDir root;
+    const auto resources = root.filePath(QStringLiteral("resources"));
+    QVERIFY(QDir().mkpath(resources + QStringLiteral("/gh")));
+    QFile script(resources + QStringLiteral("/gh/gh"));
+    QVERIFY(script.open(QIODevice::WriteOnly));
+    // gh 2.98-2.100 without a terminal: the code goes to stderr, then gh polls
+    // GitHub until the user enters it.
+    script.write("#!/bin/sh\n"
+                 "printf '\\n! One-time code (ABC1-2345) copied to clipboard\\n' >&2\n"
+                 "printf 'Open this URL to continue in your web browser: https://github.com/login/device\\n' >&2\n"
+                 "exec sleep 30\n");
+    script.close();
+    QVERIFY(script.setPermissions(script.permissions() | QFileDevice::ExeOwner));
+    relay::GitHubAuth auth({root.path(), resources, root.filePath(QStringLiteral("data")), false});
+
+    QString code;
+    auto canceled = std::make_shared<std::atomic_bool>(false);
+    std::thread watchdog([canceled] {
+      for (int i = 0; i < 100 && !canceled->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      canceled->store(true);
+    });
+    try {
+      auth.login([&code, canceled](const relay::GitHubLoginProgress& progress) {
+        if (!progress.code.isEmpty()) {
+          code = progress.code;
+          canceled->store(true);
+        }
+      }, canceled);
+    } catch (const std::runtime_error&) {
+    }
+    canceled->store(true);
+    watchdog.join();
+    QCOMPARE(code, QStringLiteral("ABC1-2345"));
+#endif
   }
 
   void scrubsInheritedTokens() {
