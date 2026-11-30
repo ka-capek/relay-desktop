@@ -105,7 +105,7 @@ must also be checked manually.
 - Public repository: <https://github.com/ka-capek/relay-desktop>
 - Default branch: `main`
 - Version: `project(RelayNative VERSION ...)` in `CMakeLists.txt`, currently
-  `0.6.1`. CI names installers from it.
+  `0.6.2`. CI names installers from it.
 - `v0.5.1` to `v0.5.5` were prereleases. On 2026-10-12 the owner chose to
   publish `v0.6.0` as the first full (non-pre) release, knowing it is unsigned
   and that macOS still needs external Git. It still does not satisfy the strict

@@ -10,7 +10,7 @@ accounts, repositories and settings carry over with no new sign-in.
 
 ## Download
 
-[**Relay 0.6.1**](https://github.com/ka-capek/relay-desktop/releases/tag/v0.6.1)
+[**Relay 0.6.2**](https://github.com/ka-capek/relay-desktop/releases/tag/v0.6.2)
 adds line-by-line conflict resolution and Linux x86_64 support; 0.6.0 was the
 first full release. The Windows setup includes Git for Windows and the GitHub CLI;
 the macOS DMG includes the GitHub CLI and uses the Git from the Xcode Command
