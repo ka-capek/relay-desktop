@@ -14,7 +14,10 @@ Commit `ca05c2b` passed the pinned Qt macOS and Windows CI jobs, including the
 macOS source installer, in run 34118316989. Linux x64 was added on 2026-11-12
 at the owner's request (section 5.4); its build, tests (including the keyring
 round trip), source installer and archive first passed for commit `0a7e197`
-in run 43291997133. It has not been used on a real desktop session yet.
+in run 43291997133. The first real desktop use was the `v0.6.2` archive on
+2026-12-01, on what the owner believes is a default Ubuntu desktop (version and
+X11/Wayland session not recorded): installation and GitHub sign-in worked,
+after 0.6.2 fixed the device code never reaching the login dialog.
 
 ## 1. Product Definition
 
