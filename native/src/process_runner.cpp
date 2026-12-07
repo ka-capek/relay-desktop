@@ -14,6 +14,11 @@ QString bestError(const ProcessResult& result, const QString& fallback) {
   return detail.isEmpty() ? fallback : detail;
 }
 
+QString idleMessage(const QString& program, const int milliseconds) {
+  return QStringLiteral("%1 received nothing for %2 seconds and was stopped. Check the network connection and try again.")
+      .arg(QFileInfo(program).completeBaseName(), QString::number(milliseconds / 1000));
+}
+
 void appendBounded(QByteArray& destination, const QByteArray& value, const qsizetype maximum) {
   if (maximum <= 0) return;
   const auto remaining = std::max<qsizetype>(0, maximum - destination.size());
@@ -61,9 +66,12 @@ ProcessResult ProcessRunner::run(const ProcessRequest& request) {
   ProcessResult result;
   QElapsedTimer elapsed;
   elapsed.start();
+  QElapsedTimer quiet;
+  quiet.start();
   const auto drain = [&] {
     const auto output = process.readAllStandardOutput();
     const auto error = process.readAllStandardError();
+    if (!output.isEmpty() || !error.isEmpty()) quiet.restart();
     const auto used = result.standardOutput.size() + result.standardError.size();
     const auto available = std::max<qsizetype>(0, request.maximumOutputBytes - used);
     if (output.size() > available || error.size() > available - output.size()) {
@@ -77,11 +85,17 @@ ProcessResult ProcessRunner::run(const ProcessRequest& request) {
   while (process.state() != QProcess::NotRunning) {
     process.waitForReadyRead(50);
     drain();
-    if (request.timeoutMilliseconds >= 0 && elapsed.elapsed() >= request.timeoutMilliseconds &&
+    if (request.timeoutMilliseconds > 0 && elapsed.elapsed() >= request.timeoutMilliseconds &&
         process.state() != QProcess::NotRunning) {
       process.kill();
       process.waitForFinished(2000);
       throw ProcessError(QStringLiteral("%1 timed out.").arg(request.program), std::move(result));
+    }
+    if (request.idleTimeoutMilliseconds > 0 && quiet.elapsed() >= request.idleTimeoutMilliseconds &&
+        process.state() != QProcess::NotRunning) {
+      process.kill();
+      process.waitForFinished(2000);
+      throw ProcessError(idleMessage(request.program, request.idleTimeoutMilliseconds), std::move(result));
     }
   }
   drain();
@@ -100,12 +114,20 @@ AsyncProcess::AsyncProcess(QObject* parent) : QObject(parent) {
     timedOut_ = true;
     process_.kill();
   });
+  idleTimeout_.setSingleShot(true);
+  connect(&idleTimeout_, &QTimer::timeout, this, [this] {
+    if (!isRunning()) return;
+    idle_ = true;
+    process_.kill();
+  });
   connect(&process_, &QProcess::readyReadStandardOutput, this, [this] {
+    if (idleTimeoutMilliseconds_ > 0) idleTimeout_.start(idleTimeoutMilliseconds_);
     const auto value = process_.readAllStandardOutput();
     appendBounded(standardOutput_, value, maximumOutputBytes_);
     emit outputAvailable(QString::fromUtf8(value));
   });
   connect(&process_, &QProcess::readyReadStandardError, this, [this] {
+    if (idleTimeoutMilliseconds_ > 0) idleTimeout_.start(idleTimeoutMilliseconds_);
     const auto value = process_.readAllStandardError();
     appendBounded(standardError_, value, maximumOutputBytes_);
     emit outputAvailable(QString::fromUtf8(value));
@@ -115,10 +137,12 @@ AsyncProcess::AsyncProcess(QObject* parent) : QObject(parent) {
   });
   connect(&process_, &QProcess::finished, this, [this](const int code, const QProcess::ExitStatus status) {
     timeout_.stop();
+    idleTimeout_.stop();
     appendBounded(standardOutput_, process_.readAllStandardOutput(), maximumOutputBytes_);
     appendBounded(standardError_, process_.readAllStandardError(), maximumOutputBytes_);
     const ProcessResult result{code, status, standardOutput_, standardError_};
     if (timedOut_) emit failed(QStringLiteral("%1 timed out.").arg(program_));
+    else if (idle_) emit failed(idleMessage(program_, idleTimeoutMilliseconds_));
     else if (canceled_) return;
     else if (status != QProcess::NormalExit || code != 0) emit failed(bestError(result, QStringLiteral("Process failed.")));
     else emit completed(result);
@@ -138,6 +162,8 @@ void AsyncProcess::start(const ProcessRequest& request) {
   standardError_.clear();
   canceled_ = false;
   timedOut_ = false;
+  idle_ = false;
+  idleTimeoutMilliseconds_ = request.idleTimeoutMilliseconds;
   program_ = request.program;
   maximumOutputBytes_ = request.maximumOutputBytes;
   process_.setProgram(request.program);
@@ -148,12 +174,14 @@ void AsyncProcess::start(const ProcessRequest& request) {
   if (!request.standardInput.isEmpty()) process_.write(request.standardInput);
   process_.closeWriteChannel();
   if (request.timeoutMilliseconds > 0) timeout_.start(request.timeoutMilliseconds);
+  if (idleTimeoutMilliseconds_ > 0) idleTimeout_.start(idleTimeoutMilliseconds_);
 }
 
 void AsyncProcess::cancel() {
   if (!isRunning()) return;
   canceled_ = true;
   timeout_.stop();
+  idleTimeout_.stop();
   emit failed(QStringLiteral("Operation canceled."));
   process_.kill();
 }
