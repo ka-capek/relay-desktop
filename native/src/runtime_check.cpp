@@ -26,19 +26,21 @@ QString runtimeInstallHelp(const RuntimeTool tool) {
 
 QString systemRuntimeExecutable(const RuntimeTool tool) {
   const auto name = tool == RuntimeTool::git ? QStringLiteral("git") : QStringLiteral("gh");
-  if (!QStandardPaths::findExecutable(name).isEmpty()) return name;
+  if (const auto resolved = QStandardPaths::findExecutable(name); !resolved.isEmpty()) return resolved;
   QStringList candidates;
 #ifdef Q_OS_WIN
   // An already-running application does not inherit PATH changes made by an
   // installer. Recheck standard user/system locations on each operation.
   const auto relative = tool == RuntimeTool::git ? QStringLiteral("Git/cmd/git.exe")
                                                 : QStringLiteral("GitHub CLI/gh.exe");
+  const auto localAppData = qEnvironmentVariable("LOCALAPPDATA");
   for (const auto& root : {qEnvironmentVariable("ProgramW6432"), qEnvironmentVariable("ProgramFiles"),
-                          QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath(QStringLiteral("Programs"))}) {
+                          localAppData.isEmpty() ? QString{} : QDir(localAppData).filePath(QStringLiteral("Programs"))}) {
     if (!root.isEmpty()) candidates.append(QDir(root).filePath(relative));
   }
 #elif defined(Q_OS_MACOS)
   candidates.append(QStringLiteral("/opt/homebrew/bin/%1").arg(name));
+  candidates.append(QStringLiteral("/usr/local/bin/%1").arg(name));
 #else
   // A desktop launcher may start Relay without the login shell's PATH.
   for (const auto& directory : {QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/bin"),

@@ -96,7 +96,7 @@ foreach(target IN ITEMS relay_native relay_native_core)
   target_compile_definitions(${target} PRIVATE
     QT_NO_CAST_FROM_ASCII
     QT_NO_CAST_TO_ASCII
-    RELAY_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    $<$<OR:$<CONFIG:Debug>,$<BOOL:${RELAY_BUILD_TESTS}>>:RELAY_SOURCE_DIR="${PROJECT_SOURCE_DIR}">
     RELAY_VERSION="${PROJECT_VERSION}"
   )
   target_link_libraries(${target} PUBLIC

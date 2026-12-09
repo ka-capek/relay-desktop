@@ -26,20 +26,29 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer
 if (!(Test-Path -LiteralPath $vswhere)) {
     throw 'Install Visual Studio C++ Build Tools with the Desktop development with C++ workload and Windows SDK.'
 }
-$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'An x64 Visual Studio C++ toolchain and Windows SDK are required.' }
+$installations = @(& $vswhere -all -sort -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+if ($LASTEXITCODE -ne 0 -or $installations.Count -eq 0) { throw 'An x64 Visual Studio C++ toolchain and Windows SDK are required.' }
 # MSVC 14.50+ (Visual Studio 2026) STL refuses Clang older than 22 (STL1000),
-# so with LLVM 20 select the newest installed VS 2022 (14.4x) toolset.
+# so with LLVM 20 pick the newest installation carrying a compatible (< 14.50) toolset.
+$vs = $null
 $devCmdArguments = '-arch=amd64 -host_arch=amd64'
-$msvcRoot = Join-Path $vs 'VC/Tools/MSVC'
-$toolsets = @(Get-ChildItem -LiteralPath $msvcRoot -Directory -ErrorAction SilentlyContinue |
-    ForEach-Object { try { [version]$_.Name } catch { $null } } | Where-Object { $_ } | Sort-Object -Descending)
-if ($toolsets.Count -gt 0 -and $toolsets[0] -ge [version]'14.50') {
-    $compatible = @($toolsets | Where-Object { $_.Major -eq 14 -and $_.Minor -ge 40 -and $_.Minor -lt 50 })
-    if ($compatible.Count -eq 0) {
-        throw 'Visual Studio 2026 needs the "MSVC v143 - VS 2022 C++ x64/x86 build tools (v14.4x)" component for LLVM 20. Add it in the Visual Studio Installer.'
+foreach ($candidate in $installations) {
+    $msvcRoot = Join-Path $candidate 'VC/Tools/MSVC'
+    $toolsets = @(Get-ChildItem -LiteralPath $msvcRoot -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { try { [version]$_.Name } catch { $null } } | Where-Object { $_ } | Sort-Object -Descending)
+    if ($toolsets.Count -eq 0 -or $toolsets[0] -lt [version]'14.50') {
+        $vs = $candidate
+        break
     }
-    $devCmdArguments += " -vcvars_ver=$($compatible[0])"
+    $compatible = @($toolsets | Where-Object { $_.Major -eq 14 -and $_.Minor -ge 40 -and $_.Minor -lt 50 })
+    if ($compatible.Count -gt 0) {
+        $vs = $candidate
+        $devCmdArguments += " -vcvars_ver=$($compatible[0])"
+        break
+    }
+}
+if (!$vs) {
+    throw 'Visual Studio 2026 needs the "MSVC v143 - VS 2022 C++ x64/x86 build tools (v14.4x)" component (or a side-by-side VS 2022 installation) for LLVM 20. Add it in the Visual Studio Installer.'
 }
 # Launch-VsDevShell.ps1 cannot pass -vcvars_ver; Enter-VsDevShell can.
 Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')

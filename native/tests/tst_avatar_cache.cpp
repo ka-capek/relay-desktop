@@ -10,7 +10,11 @@ class AvatarCacheTest final : public QObject {
  private slots:
   void restrictsHostsAndSchemes() {
     QVERIFY(relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://avatars.githubusercontent.com/u/1"))));
-    QVERIFY(relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://foo.githubusercontent.com/a.png"))));
+    QVERIFY(relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://avatars0.githubusercontent.com/u/1"))));
+    QVERIFY(!relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://foo.githubusercontent.com/a.png"))));
+    QVERIFY(!relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://raw.githubusercontent.com/a/b/c.png"))));
+    QVERIFY(!relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://user@avatars.githubusercontent.com/u/1"))));
+    QVERIFY(!relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://avatars.githubusercontent.com:8443/u/1"))));
     QVERIFY(!relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("http://avatars.githubusercontent.com/u/1"))));
     QVERIFY(!relay::AvatarCache::isAllowedUrl(QUrl(QStringLiteral("https://example.com/a.png"))));
   }

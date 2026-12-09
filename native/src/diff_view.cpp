@@ -173,12 +173,13 @@ void DiffView::setDiff(QString diff) {
 
 void DiffView::resizeEvent(QResizeEvent* event) {
   QTableView::resizeEvent(event);
-  rebuildSpansAndWidths();
+  updateColumnWidths();
 }
 
 void DiffView::setPreview(const FilePreview& preview) {
   if (preview.before.isNull() && preview.after.isNull()) {
-    if (!before_.isNull() || !after_.isNull() || model_->diff() != preview.diff) setDiff(preview.diff);
+    if (!before_.isNull() || !after_.isNull() || model_->diff() != preview.diff || emptyText_.isEmpty())
+      setDiff(preview.diff);
     return;
   }
   clearDiff();
@@ -260,34 +261,37 @@ void DiffView::paintEvent(QPaintEvent* event) {
 
 void DiffView::rebuildSpansAndWidths() {
   clearSpans();
-  for (int row = 0; row < model_->rowCount(); ++row) {
-    if (model_->isHunk(row)) {
-      setSpan(row, DiffModel::oldLineColumn, 1, DiffModel::columnCountValue);
-    }
+  for (const int row : model_->hunkRows()) {
+    setSpan(row, DiffModel::oldLineColumn, 1, DiffModel::columnCountValue);
   }
 
-  int widest = 0;
-  int oldGutter = gutterWidth;
-  int newGutter = gutterWidth;
   const QFontMetrics metrics{codeFont_};
-  for (int row = 0; row < model_->rowCount(); ++row) {
-    widest = std::max(widest, metrics.horizontalAdvance(model_->textAt(row).toString()));
-    const auto line = model_->lineAt(row);
-    oldGutter = std::max(oldGutter, metrics.horizontalAdvance(line.oldLine) + 18);
-    newGutter = std::max(newGutter, metrics.horizontalAdvance(line.newLine) + 18);
-  }
+  const int widest = metrics.horizontalAdvance(model_->widestText().toString());
+  const qint64 maxOld = model_->maximumOldLine();
+  const qint64 maxNew = model_->maximumNewLine();
+  cachedOldGutter_ = maxOld >= 0
+      ? std::max(gutterWidth, metrics.horizontalAdvance(QString::number(maxOld)) + 18)
+      : gutterWidth;
+  cachedNewGutter_ = maxNew >= 0
+      ? std::max(gutterWidth, metrics.horizontalAdvance(QString::number(maxNew)) + 18)
+      : gutterWidth;
   const qint64 requestedWidth = static_cast<qint64>(widest) + 24;
-  const int contentWidth = static_cast<int>(std::clamp<qint64>(
+  cachedContentWidth_ = static_cast<int>(std::clamp<qint64>(
       requestedWidth, minimumTextWidth, static_cast<qint64>(QWIDGETSIZE_MAX)));
 
+  updateColumnWidths();
+  copyAction_->setEnabled(selectionModel()->hasSelection());
+  viewport()->update();
+}
+
+void DiffView::updateColumnWidths() {
   // Text fills the visible width (so row backgrounds reach the edge) and
   // scrolls only when lines are wider; an empty diff takes no width at all.
   const bool empty = model_->rowCount() == 0;
-  setColumnWidth(DiffModel::oldLineColumn, empty ? 0 : oldGutter);
-  setColumnWidth(DiffModel::newLineColumn, empty ? 0 : newGutter);
-  setColumnWidth(DiffModel::textColumn, empty ? 0 : std::max(contentWidth, viewport()->width() - oldGutter - newGutter));
-  copyAction_->setEnabled(selectionModel()->hasSelection());
-  viewport()->update();
+  setColumnWidth(DiffModel::oldLineColumn, empty ? 0 : cachedOldGutter_);
+  setColumnWidth(DiffModel::newLineColumn, empty ? 0 : cachedNewGutter_);
+  setColumnWidth(DiffModel::textColumn,
+                 empty ? 0 : std::max(cachedContentWidth_, viewport()->width() - cachedOldGutter_ - cachedNewGutter_));
 }
 
 }  // namespace relay

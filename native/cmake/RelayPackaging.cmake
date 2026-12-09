@@ -148,11 +148,11 @@ function(relay_configure_packaging)
   _relay_first_existing(_git_license
     "${RELAY_GIT_LICENSE_FILE}"
     "${RELAY_RUNTIME_ROOT}/git/${_platform}/LICENSE.txt"
-    "${RELAY_RUNTIME_ROOT}/git/win-x64/LICENSE.txt")
+    "${RELAY_RUNTIME_ROOT}/licenses/${_platform}/Git-LICENSE.txt")
   _relay_first_existing(_gh_license
     "${RELAY_GH_LICENSE_FILE}"
     "${RELAY_RUNTIME_ROOT}/gh/${_platform}/LICENSE.txt"
-    "${RELAY_RUNTIME_ROOT}/gh/win-x64/LICENSE.txt")
+    "${RELAY_RUNTIME_ROOT}/licenses/${_platform}/GitHub-CLI-LICENSE.txt")
 
   if(RELAY_PACKAGE_STRICT)
     if(NOT RELAY_PACKAGE_DEPLOY_QT)
@@ -198,14 +198,16 @@ function(relay_configure_packaging)
     execute_process(
       COMMAND "${_gh_root}/${_gh_entry}" --version
       RESULT_VARIABLE _gh_version_result OUTPUT_VARIABLE _gh_version_output ERROR_VARIABLE _gh_version_error)
+    string(REGEX REPLACE "([.^$+*?()\\[\\]{}|\\\\])" "\\\\\\1" _git_version_regex "${RELAY_BUNDLED_GIT_VERSION}")
+    string(REGEX REPLACE "([.^$+*?()\\[\\]{}|\\\\])" "\\\\\\1" _gh_version_regex "${RELAY_BUNDLED_GH_VERSION}")
     if(RELAY_PACKAGE_STRICT AND
-       (NOT _git_version_result EQUAL 0 OR NOT _git_version_output MATCHES "${RELAY_BUNDLED_GIT_VERSION}"))
+       (NOT _git_version_result EQUAL 0 OR NOT _git_version_output MATCHES "(^|[^0-9.])${_git_version_regex}([^0-9.]|$)"))
       message(FATAL_ERROR
         "Bundled Git does not match RELAY_BUNDLED_GIT_VERSION=${RELAY_BUNDLED_GIT_VERSION}: "
         "${_git_version_output}${_git_version_error}")
     endif()
     if(RELAY_PACKAGE_STRICT AND
-       (NOT _gh_version_result EQUAL 0 OR NOT _gh_version_output MATCHES "${RELAY_BUNDLED_GH_VERSION}"))
+       (NOT _gh_version_result EQUAL 0 OR NOT _gh_version_output MATCHES "(^|[^0-9.])${_gh_version_regex}([^0-9.]|$)"))
       message(FATAL_ERROR
         "Bundled gh does not match RELAY_BUNDLED_GH_VERSION=${RELAY_BUNDLED_GH_VERSION}: "
         "${_gh_version_output}${_gh_version_error}")

@@ -46,6 +46,10 @@ class DiffModel final : public QAbstractTableModel {
   [[nodiscard]] DiffLineKind kindAt(int row) const noexcept;
   [[nodiscard]] QStringView textAt(int row) const noexcept;
   [[nodiscard]] bool isHunk(int row) const noexcept;
+  [[nodiscard]] const QList<int>& hunkRows() const noexcept;
+  [[nodiscard]] QStringView widestText() const noexcept;
+  [[nodiscard]] qint64 maximumOldLine() const noexcept;
+  [[nodiscard]] qint64 maximumNewLine() const noexcept;
 
  private:
   struct Row {
@@ -62,6 +66,10 @@ class DiffModel final : public QAbstractTableModel {
 
   QString diff_;
   QList<Row> rows_;
+  QList<int> hunkRows_;
+  int widestRow_{-1};
+  qint64 maximumOldLine_{-1};
+  qint64 maximumNewLine_{-1};
 };
 
 }  // namespace relay

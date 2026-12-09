@@ -127,32 +127,35 @@ QString AppPaths::avatarCacheDirectory() {
 
 RuntimePaths AppPaths::resolveRuntimes(
     const QString& applicationDirectory, const QString& sourceDirectory, const RuntimePlatform platform) {
-  const auto resources = packagedResourceRoot(applicationDirectory, platform);
-  const auto developmentRuntime = joined(
-      sourceDirectory, QStringLiteral("runtime/%1").arg(QStringLiteral("git/%1").arg(platformFolder(platform))));
-  const auto packagedGitRoot = joined(resources, QStringLiteral("git"));
-  const auto packagedGit = joined(packagedGitRoot, gitRelativeExecutable(platform));
-  const auto developmentGit = joined(developmentRuntime, gitRelativeExecutable(platform));
+  const auto resources = applicationDirectory.isEmpty() ? QString{} : packagedResourceRoot(applicationDirectory, platform);
+  const auto developmentRuntime = sourceDirectory.isEmpty()
+      ? QString{}
+      : joined(sourceDirectory, QStringLiteral("runtime/%1").arg(QStringLiteral("git/%1").arg(platformFolder(platform))));
+  const auto packagedGitRoot = resources.isEmpty() ? QString{} : joined(resources, QStringLiteral("git"));
+  const auto packagedGit = packagedGitRoot.isEmpty() ? QString{} : joined(packagedGitRoot, gitRelativeExecutable(platform));
+  const auto developmentGit = developmentRuntime.isEmpty() ? QString{} : joined(developmentRuntime, gitRelativeExecutable(platform));
 
   GitRuntime git;
   git.platform = platform;
-  git.executable = executableIfPresent(packagedGit, {});
+  git.executable = packagedGit.isEmpty() ? QString{} : executableIfPresent(packagedGit, {});
   if (!git.executable.isEmpty()) {
     git.root = packagedGitRoot;
   } else {
-    git.executable = executableIfPresent(developmentGit, QStringLiteral("git"));
+    git.executable = developmentGit.isEmpty() ? QStringLiteral("git")
+                                              : executableIfPresent(developmentGit, QStringLiteral("git"));
     if (git.executable != QStringLiteral("git")) git.root = developmentRuntime;
   }
 
   const auto cliName = githubCliName(platform);
-  const auto packagedCli = joined(resources, QStringLiteral("gh/%1").arg(cliName));
-  const auto developmentCli = joined(
-      sourceDirectory, QStringLiteral("runtime/gh/%1/%2").arg(platformFolder(platform), cliName));
+  const auto packagedCli = resources.isEmpty() ? QString{} : joined(resources, QStringLiteral("gh/%1").arg(cliName));
+  const auto developmentCli = sourceDirectory.isEmpty()
+      ? QString{}
+      : joined(sourceDirectory, QStringLiteral("runtime/gh/%1/%2").arg(platformFolder(platform), cliName));
 
   RuntimePaths result;
   result.git = std::move(git);
-  result.githubCliExecutable = executableIfPresent(
-      packagedCli, executableIfPresent(developmentCli, cliName));
+  const auto fallbackCli = developmentCli.isEmpty() ? cliName : executableIfPresent(developmentCli, cliName);
+  result.githubCliExecutable = packagedCli.isEmpty() ? fallbackCli : executableIfPresent(packagedCli, fallbackCli);
   return result;
 }
 

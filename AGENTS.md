@@ -108,7 +108,7 @@ must also be checked manually.
 - Public repository: <https://github.com/ka-capek/relay-desktop>
 - Default branch: `main`
 - Version: `project(RelayNative VERSION ...)` in `CMakeLists.txt`, currently
-  `0.6.3`. CI names installers from it.
+  `0.6.4`. CI names installers from it.
 - `v0.5.1` to `v0.5.5` were prereleases. On 2026-10-12 the owner chose to
   publish `v0.6.0` as the first full (non-pre) release, knowing it is unsigned
   and that macOS still needs external Git. It still does not satisfy the strict
@@ -174,6 +174,10 @@ account-repository lookup may publish success or failure. Changing the dialog's
 account clears its previous repository selection before requesting another
 list. `runAsync` checks optional freshness predicates before reading a future
 and unwraps `QUnhandledException` so service error messages survive QtConcurrent.
+Workers run on the controller's own `QThreadPool` and capture only service
+handles and the `alive_` handle, never the controller. Its destructor waits up
+to 5 seconds and then releases a still-busy pool, so quitting during a long
+clone or a stalled forge request does not hang.
 
 ### 5.1 Historical native continuation and review, 2026-09-06
 

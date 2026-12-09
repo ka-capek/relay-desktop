@@ -34,6 +34,7 @@ class DiffView final : public QTableView {
 
  private:
   void rebuildSpansAndWidths();
+  void updateColumnWidths();
   // Shown when a file has no text diff; empty after clearDiff().
   QString emptyText_;
 
@@ -42,6 +43,9 @@ class DiffView final : public QTableView {
   QFont codeFont_;
   QImage before_;
   QImage after_;
+  int cachedOldGutter_{};
+  int cachedNewGutter_{};
+  int cachedContentWidth_{};
 };
 
 }  // namespace relay

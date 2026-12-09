@@ -435,9 +435,16 @@ bool validEmail(const QString& value) {
 
 bool validSshHost(const QString& value) {
   const QString host = value.trimmed();
-  if (host.isEmpty()) return false;
-  static const QRegularExpression invalid{QStringLiteral(R"([\s/\\])")};
+  if (host.isEmpty() || host.startsWith(u'-')) return false;
+  static const QRegularExpression invalid{QStringLiteral(R"([\s/\\[:cntrl:]])")};
   return !invalid.match(host).hasMatch();
+}
+
+bool validSshUser(const QString& value) {
+  const QString user = value.trimmed();
+  if (user.startsWith(u'-')) return false;
+  static const QRegularExpression invalid{QStringLiteral(R"([\s[:cntrl:]])")};
+  return !invalid.match(user).hasMatch();
 }
 
 }  // namespace
@@ -1047,6 +1054,7 @@ SshProfileDialog::SshProfileDialog(QWidget* parent) : QDialog(parent) {
   });
   connect(chooseIdentity, &QPushButton::clicked, this, &SshProfileDialog::chooseIdentityFile);
   connect(hostEdit_, &QLineEdit::textChanged, this, &SshProfileDialog::updateValidation);
+  connect(userEdit_, &QLineEdit::textChanged, this, &SshProfileDialog::updateValidation);
   connect(portEdit_, &QLineEdit::textChanged, this, &SshProfileDialog::updateValidation);
   updateValidation();
   labelEdit_->setFocus(Qt::OtherFocusReason);
@@ -1079,7 +1087,7 @@ SshProfile SshProfileDialog::profile() const {
 }
 
 bool SshProfileDialog::isProfileValid() const {
-  if (!validSshHost(hostEdit_->text())) return false;
+  if (!validSshHost(hostEdit_->text()) || !validSshUser(userEdit_->text())) return false;
   const QString port = portEdit_->text().trimmed();
   if (port.isEmpty()) return true;
   bool ok = false;

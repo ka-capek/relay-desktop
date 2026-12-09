@@ -70,9 +70,11 @@ QString AvatarCache::read(const QString& accountId) const {
 
 bool AvatarCache::isAllowedUrl(const QUrl& url) {
   if (url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0) return false;
-  const auto host = url.host().toLower();
-  return host == QStringLiteral("avatars.githubusercontent.com") ||
-         host.endsWith(QStringLiteral(".githubusercontent.com"));
+  if (!url.userInfo().isEmpty() || (url.port() != -1 && url.port() != 443)) return false;
+  static const QRegularExpression allowedHost(
+      QStringLiteral(R"(^avatars[0-9]*\.githubusercontent\.com$)"),
+      QRegularExpression::CaseInsensitiveOption);
+  return allowedHost.match(url.host()).hasMatch();
 }
 
 QString AvatarCache::store(const QString& accountId, const QByteArray& contentType,
@@ -103,13 +105,19 @@ QString AvatarCache::fetch(const QString& accountId, const QUrl& avatarUrl) cons
     QNetworkRequest request(avatarUrl);
     request.setRawHeader(QByteArrayLiteral("User-Agent"), QByteArrayLiteral("Relay-Desktop"));
     request.setTransferTimeout(30000);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     auto* reply = manager.get(request);
+    bool oversized = false;
+    QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply, &oversized] {
+      if (reply->bytesAvailable() > maximumBytes) { oversized = true; reply->abort(); }
+    });
     QEventLoop loop;
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    loop.exec();
+    if (!reply->isFinished()) loop.exec();
+    const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const auto type = reply->header(QNetworkRequest::ContentTypeHeader).toByteArray();
-    const auto payload = reply->read(maximumBytes + 1);
-    const auto ok = reply->error() == QNetworkReply::NoError;
+    const auto payload = oversized ? QByteArray{} : reply->read(maximumBytes + 1);
+    const auto ok = !oversized && reply->error() == QNetworkReply::NoError && status >= 200 && status < 300;
     reply->deleteLater();
     return ok ? store(accountId, type, payload) : QString{};
   } catch (...) {

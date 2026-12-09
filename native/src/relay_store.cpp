@@ -35,8 +35,8 @@ QJsonObject sanitizedAccount(QJsonObject account) {
 
 std::optional<QJsonObject> normalizedSshProfile(QJsonObject profile, const qint64 nowMilliseconds) {
   const auto host = profile.value(QStringLiteral("host")).toString().trimmed().toLower();
-  static const QRegularExpression forbiddenHostCharacter(QStringLiteral(R"([\s/\\])"));
-  if (host.isEmpty() || forbiddenHostCharacter.match(host).hasMatch()) return std::nullopt;
+  static const QRegularExpression forbiddenHostCharacter(QStringLiteral(R"([\s/\\[:cntrl:]])"));
+  if (host.isEmpty() || host.startsWith(u'-') || forbiddenHostCharacter.match(host).hasMatch()) return std::nullopt;
 
   auto id = profile.value(QStringLiteral("id")).toString().trimmed();
   if (id.isEmpty()) id = QStringLiteral("ssh-%1-%2").arg(host).arg(nowMilliseconds);
@@ -44,6 +44,8 @@ std::optional<QJsonObject> normalizedSshProfile(QJsonObject profile, const qint6
   if (label.isEmpty()) label = host;
 
   const auto user = profile.value(QStringLiteral("user")).toString().trimmed();
+  static const QRegularExpression forbiddenUserCharacter(QStringLiteral(R"([\s[:cntrl:]])"));
+  if (user.startsWith(u'-') || forbiddenUserCharacter.match(user).hasMatch()) return std::nullopt;
   const auto identityFile = profile.value(QStringLiteral("identityFile")).toString().trimmed();
   QJsonValue port = QJsonValue::Null;
   const auto requestedPort = profile.value(QStringLiteral("port"));

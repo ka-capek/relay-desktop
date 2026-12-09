@@ -54,7 +54,7 @@ QJsonObject definition(const QString& id) {
 }
 
 QString validate(const QJsonObject& object) {
-  static const QRegularExpression hex(QStringLiteral("^#[0-9a-fA-F]{6}$"));
+  static const QRegularExpression hex(QStringLiteral(R"(^#[0-9a-fA-F]{6}\z)"));
   for (auto it = object.begin(); it != object.end(); ++it) {
     if (it.key() == QStringLiteral("branches")) {
       const auto array = it.value().toArray();

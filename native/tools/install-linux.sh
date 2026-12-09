@@ -61,6 +61,9 @@ done
 [ "$(uname -s)" = Linux ] || fail 'This installer requires Linux.'
 [ "$(uname -m)" = x86_64 ] || fail 'This installer supports 64-bit x86 (x86_64) only.'
 [ "$(id -u)" -ne 0 ] || fail 'Run as your normal user, without sudo.'
+if [ "$install" -eq 1 ] && pgrep -u "$(id -u)" -x Relay >/dev/null 2>&1; then
+  fail 'Quit Relay before installing an update.'
+fi
 if [ -n "$runtimes" ]; then
   runtimes=$(cd "$runtimes" 2>/dev/null && pwd -P) || fail '--runtimes must be an existing directory.'
 fi
@@ -175,8 +178,17 @@ find "$app/plugins" -name '*.debug' -delete
 # Official Qt libraries look for each other beside themselves and plugins
 # look in ../../lib, so the Qt libraries they resolve to go into lib/ as is.
 qt_libraries() {
-  LD_LIBRARY_PATH="$qt_dir/lib" ldd "$@" 2>/dev/null |
-    awk -v root="$qt_dir/lib/" '$2 == "=>" && index($3, root) == 1 { print $3 }' | sort -u
+  RELAY_QT_LIB_ROOT="$qt_dir/lib/" LD_LIBRARY_PATH="$qt_dir/lib" ldd "$@" 2>/dev/null |
+    awk '
+      BEGIN { root = ENVIRON["RELAY_QT_LIB_ROOT"] }
+      {
+        arrow = index($0, " => ")
+        if (arrow == 0) next
+        rest = substr($0, arrow + 4)
+        sub(/ \(0x[0-9a-fA-F]+\)$/, "", rest)
+        if (index(rest, root) == 1) print rest
+      }
+    ' | sort -u
 }
 {
   qt_libraries "$app/Relay"

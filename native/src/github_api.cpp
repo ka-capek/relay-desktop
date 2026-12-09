@@ -1,5 +1,6 @@
 #include "relay/github_api.hpp"
 
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QNetworkAccessManager>
@@ -49,7 +50,7 @@ GitHubApi::Response GitHubApi::get(const QUrl& url, const QString& token, const 
   deadline.start(30000);
   QEventLoop loop;
   QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-  loop.exec();
+  if (!reply->isFinished()) loop.exec();
 
   if (oversized) throw std::runtime_error("GitHub returned a response too large to process.");
   const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -58,7 +59,7 @@ GitHubApi::Response GitHubApi::get(const QUrl& url, const QString& token, const 
   const auto networkError = reply->error();
   const auto networkMessage = reply->errorString();
   reply->deleteLater();
-  if (networkError != QNetworkReply::NoError && status == 0) {
+  if (networkError != QNetworkReply::NoError && (status == 0 || (status >= 200 && status < 300))) {
     throw std::runtime_error(QStringLiteral("GitHub could not be reached: %1").arg(networkMessage).toStdString());
   }
 
@@ -131,13 +132,26 @@ GitHubRepositoryPage GitHubApi::repositories(const QString& token, const QString
   next.setQuery(query);
 
   static const QRegularExpression nextLink(QStringLiteral("<([^>]+)>;\\s*rel=\"next\""));
-  while (next.isValid() && !next.isEmpty()) {
+  QSet<QString> visited;
+  QElapsedTimer elapsed;
+  elapsed.start();
+  constexpr int maximumPages = 1000;
+  constexpr qsizetype maximumEntries = 100000;
+  for (int page = 0; page < maximumPages && next.isValid() && !next.isEmpty(); ++page) {
+    if (elapsed.elapsed() > 120000) throw std::runtime_error("Listing GitHub repositories timed out.");
+    const auto key = next.toString(QUrl::FullyEncoded);
+    if (visited.contains(key)) break;
+    visited.insert(key);
     const auto response = get(next, token);
     if (response.status < 200 || response.status >= 300 || !response.body.isArray()) {
       throw std::runtime_error(githubError(response.status, response.body,
           QStringLiteral("GitHub credentials for @%1 expired. Sign in again.").arg(handle)).toStdString());
     }
     for (const auto& entry : response.body.array()) {
+      if (result.repositories.size() + result.hidden >= maximumEntries) {
+        next = QUrl{};
+        break;
+      }
       const auto object = entry.toObject();
       const auto permissions = object.value(QStringLiteral("permissions"));
       bool canPush = true;
@@ -166,6 +180,7 @@ GitHubRepositoryPage GitHubApi::repositories(const QString& token, const QString
           QDateTime::fromString(object.value(QStringLiteral("updated_at")).toString(), Qt::ISODate),
       });
     }
+    if (next.isEmpty()) break;
     const auto match = nextLink.match(QString::fromLatin1(response.linkHeader));
     next = match.hasMatch() ? QUrl(match.captured(1)) : QUrl{};
   }

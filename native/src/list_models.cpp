@@ -565,8 +565,15 @@ QVariant HistoryCommitListModel::data(const QModelIndex& index, int role) const 
       return commit->refs;
     case dayLabelRole:
       return dayLabel(*commit);
-    case startsDayGroupRole:
-      return !(graphEnabled_ && !filtering()) && (index.row() == 0 || dayLabel(*commit) != dayLabel(*commitAt(index.row() - 1)));
+    case startsDayGroupRole: {
+      if (graphEnabled_ && !filtering() && !searchResults_) return false;
+      if (index.row() == 0) return true;
+      const auto* previous = commitAt(index.row() - 1);
+      if (!previous) return true;
+      if (!commit->date.isValid() || !previous->date.isValid())
+        return commit->date.isValid() != previous->date.isValid();
+      return commit->date.toLocalTime().date() != previous->date.toLocalTime().date();
+    }
     case highlightRole:
       if (search_.isEmpty() || filtering() || searchResults_) return noHighlight;
       return matches(*commit) ? matchHighlight : dimmedHighlight;
@@ -641,6 +648,7 @@ qsizetype HistoryCommitListModel::appendCommits(QList<HistoryCommit> commits) {
     if (matchesSearch(commit)) ++visibleToAdd;
   }
   const int firstVisible = rowCount();
+  const int previousGraphWidth = maxGraphWidth_;
   if (visibleToAdd > 0) {
     beginInsertRows({}, firstVisible, firstVisible + boundedSize(visibleToAdd) - 1);
   }
@@ -652,6 +660,9 @@ qsizetype HistoryCommitListModel::appendCommits(QList<HistoryCommit> commits) {
     if (visible) visibleIndices_.append(static_cast<int>(commits_.size() - 1));
   }
   if (visibleToAdd > 0) endInsertRows();
+  if (graphEnabled_ && !filtering() && !searchResults_ && maxGraphWidth_ > previousGraphWidth && firstVisible > 0) {
+    emit dataChanged(index(0), index(firstVisible - 1));
+  }
   return unique.size();
 }
 
@@ -666,6 +677,13 @@ void HistoryCommitListModel::clear() { resetHistory({}); }
 void HistoryCommitListModel::setSearch(QString search) {
   search = search.trimmed();
   if (search_ == search) return;
+  if (searchMode_ == SearchMode::highlight && !searchResults_) {
+    search_ = std::move(search);
+    branchReach_.clear();
+    for (const auto& commit : commits_) extendBranchReach(commit);
+    if (!visibleIndices_.isEmpty()) emit dataChanged(index(0), index(rowCount() - 1), {highlightRole});
+    return;
+  }
   beginResetModel();
   search_ = std::move(search);
   rebuildVisible();
@@ -674,6 +692,13 @@ void HistoryCommitListModel::setSearch(QString search) {
 
 void HistoryCommitListModel::setSearchField(const SearchField field) {
   if (searchField_ == field) return;
+  if (searchMode_ == SearchMode::highlight && !searchResults_) {
+    searchField_ = field;
+    branchReach_.clear();
+    for (const auto& commit : commits_) extendBranchReach(commit);
+    if (!visibleIndices_.isEmpty()) emit dataChanged(index(0), index(rowCount() - 1), {highlightRole});
+    return;
+  }
   beginResetModel();
   searchField_ = field;
   rebuildVisible();
@@ -682,6 +707,10 @@ void HistoryCommitListModel::setSearchField(const SearchField field) {
 
 void HistoryCommitListModel::setSearchMode(const SearchMode mode) {
   if (searchMode_ == mode) return;
+  if (search_.isEmpty() && !searchResults_) {
+    searchMode_ = mode;
+    return;
+  }
   beginResetModel();
   searchMode_ = mode;
   rebuildVisible();

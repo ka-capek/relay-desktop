@@ -205,7 +205,7 @@ QString defaultSourceRoot() {
 #ifdef RELAY_SOURCE_DIR
   return QStringLiteral(RELAY_SOURCE_DIR);
 #else
-  return QDir::currentPath();
+  return {};
 #endif
 }
 
@@ -259,20 +259,23 @@ GitService::GitService(QString resourcesPath, QString sourceRoot)
 
 QString GitService::gitExecutable() const {
 #ifdef Q_OS_WIN
-  const auto packaged = QDir(resourcesPath_).absoluteFilePath(QStringLiteral("git/cmd/git.exe"));
-  const auto development =
-      QDir(sourceRoot_).absoluteFilePath(QStringLiteral("runtime/git/win-x64/cmd/git.exe"));
+  const auto packagedRelative = QStringLiteral("git/cmd/git.exe");
+  const auto developmentRelative = QStringLiteral("runtime/git/win-x64/cmd/git.exe");
 #elif defined(Q_OS_MACOS)
-  const auto packaged = QDir(resourcesPath_).absoluteFilePath(QStringLiteral("git/bin/git"));
-  const auto development =
-      QDir(sourceRoot_).absoluteFilePath(QStringLiteral("runtime/git/mac-arm64/bin/git"));
+  const auto packagedRelative = QStringLiteral("git/bin/git");
+  const auto developmentRelative = QStringLiteral("runtime/git/mac-arm64/bin/git");
 #else
-  const auto packaged = QDir(resourcesPath_).absoluteFilePath(QStringLiteral("git/bin/git"));
-  const auto development =
-      QDir(sourceRoot_).absoluteFilePath(QStringLiteral("runtime/git/linux-x64/bin/git"));
+  const auto packagedRelative = QStringLiteral("git/bin/git");
+  const auto developmentRelative = QStringLiteral("runtime/git/linux-x64/bin/git");
 #endif
-  if (QFileInfo::exists(packaged)) return packaged;
-  if (QFileInfo::exists(development)) return development;
+  if (!resourcesPath_.isEmpty()) {
+    const auto packaged = QDir(resourcesPath_).absoluteFilePath(packagedRelative);
+    if (QFileInfo::exists(packaged)) return packaged;
+  }
+  if (!sourceRoot_.isEmpty()) {
+    const auto development = QDir(sourceRoot_).absoluteFilePath(developmentRelative);
+    if (QFileInfo::exists(development)) return development;
+  }
   return systemRuntimeExecutable(RuntimeTool::git);
 }
 
@@ -731,8 +734,30 @@ GitService::SearchResult GitService::searchHistory(const QString& repositoryPath
   if (hashPrefix.match(needle).hasMatch()) {
     const auto hash = runGitOrEmpty(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
                                            needle + QStringLiteral("^{commit}")});
-    if (!hash.isEmpty())
-      matches.append(parseHistoryPage(runGit(root, {QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("1"), format, hash, QStringLiteral("--")})));
+    if (!hash.isEmpty()) {
+      const auto reachableFrom = [&](const QString& tip) {
+        try {
+          static_cast<void>(runGit(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), hash, tip}));
+          return true;
+        } catch (const ProcessError&) {
+          return false;
+        }
+      };
+      bool inScope = false;
+      if (!reference.isEmpty()) {
+        inScope = reachableFrom(reference);
+      } else if (allBranches) {
+        inScope = !runGitOrEmpty(root, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname)"),
+                                        QStringLiteral("--contains=") + hash,
+                                        QStringLiteral("refs/heads/"), QStringLiteral("refs/remotes/")}).isEmpty() ||
+                  reachableFrom(QStringLiteral("HEAD"));
+      } else {
+        inScope = reachableFrom(QStringLiteral("HEAD"));
+      }
+      if (inScope) {
+        matches.append(parseHistoryPage(runGit(root, {QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("1"), format, hash, QStringLiteral("--")})));
+      }
+    }
   }
   std::stable_sort(matches.begin(), matches.end(), [](const HistoryCommit& left, const HistoryCommit& right) {
     return left.date > right.date;
@@ -932,7 +957,8 @@ QString GitService::getFileDiff(const QString& repositoryPath, const QString& fi
   const auto status = runGit(
       repositoryPath,
       {QStringLiteral("-c"), QStringLiteral("core.quotepath=false"), QStringLiteral("status"),
-       QStringLiteral("--porcelain=v1"), QStringLiteral("-z"), QStringLiteral("--"), filePath});
+       QStringLiteral("--porcelain=v1"), QStringLiteral("-z"), QStringLiteral("--untracked-files=all"),
+       QStringLiteral("--"), filePath});
   if (status.startsWith(QStringLiteral("??"))) {
     QFile file(repositoryPath + u'/' + filePath);
     const QFileInfo info(file);
@@ -1039,7 +1065,8 @@ FilePreview GitService::readFilePreview(const QString& root, const QString& path
 bool GitService::isSshRemote(const QString& remote) {
   const auto value = remote.trimmed();
   if (value.startsWith(QStringLiteral("ssh://"), Qt::CaseInsensitive)) return true;
-  static const QRegularExpression scpLike(QStringLiteral(R"(^[^@\s]+@[^@:\s/\\]+:)"));
+  if (value.contains(QStringLiteral("://"))) return false;
+  static const QRegularExpression scpLike(QStringLiteral(R"(^[^-@\s:/\\][^@\s:/\\]*@[^@:\s/\\]+:)"));
   static const QRegularExpression windowsDrive(QStringLiteral(R"(^[a-zA-Z]:[\\/])"));
   return scpLike.match(value).hasMatch() && !windowsDrive.match(value).hasMatch();
 }
@@ -1416,11 +1443,16 @@ void GitService::createBranch(const QString& repositoryPath, const QString& bran
 
 QString GitService::pullOrigin(const QString& repositoryPath, const QString& token,
                                const QString& handle, const QString& sshCommand) const {
+  requireIdle(repositoryPath);
   const auto upstream = runGitOrEmpty(repositoryPath, {QStringLiteral("rev-parse"),
       QStringLiteral("--abbrev-ref"), QStringLiteral("--symbolic-full-name"), QStringLiteral("@{upstream}")});
   if (!upstream.startsWith(QStringLiteral("origin/")))
     throw ProcessError(QStringLiteral("Select a branch tracking origin before pulling."));
   fetchOrigin(repositoryPath, token, handle, sshCommand);
+  if (runGitOrEmpty(repositoryPath, {QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                                     QStringLiteral("--quiet"), QStringLiteral("@{upstream}")}).isEmpty()) {
+    throw ProcessError(QStringLiteral("The remote branch %1 no longer exists on origin.").arg(upstream));
+  }
   const auto isAncestor = [&](const QString& ancestor, const QString& descendant) {
     try {
       static_cast<void>(runGit(repositoryPath, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"),

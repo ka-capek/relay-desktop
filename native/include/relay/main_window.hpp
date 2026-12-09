@@ -4,6 +4,7 @@
 
 #include <QMainWindow>
 #include <QHash>
+#include <QPointer>
 
 #include <optional>
 
@@ -155,6 +156,7 @@ class MainWindow final : public QMainWindow {
   QAction* forcePushAction_{};
   QString pullRequestAfterPush_;
   QString forcePushOfferPath_;
+  bool forcePushOfferReady_{};
   QString preconfirmedRebase_;  // chosen in the diverged-pull dialog
   QList<QPair<QString, QString>> editors_;
   QAction* openEditorAction_{};
@@ -174,8 +176,13 @@ class MainWindow final : public QMainWindow {
   QString commitPreviewKey_;
   QString lastOpenedDeviceCode_;
   QString newlyConnectedAccountId_;
+  struct CommitDraft {
+    QString summary;
+    QString description;
+    QString coAuthors;
+  };
   bool accountConnectionPending_{};
-  QHash<QString, QPair<QString, QString>> commitDrafts_;
+  QHash<QString, CommitDraft> commitDrafts_;
   QList<QAction*> workflowActions_;
   QPushButton* conflictButton_{};
   QTimer* noticeTimer_{};
@@ -184,11 +191,11 @@ class MainWindow final : public QMainWindow {
   QList<QSplitter*> splitters_;
   QJsonObject defaultLayout_;
   bool layoutRestored_{};
-  QDialog* loginDialog_{};
+  QPointer<QDialog> loginDialog_;
   QWidget* runtimeBanner_{};
   QLabel* runtimeMessage_{};
   QPushButton* runtimeRetry_{};
-  QLineEdit* loginCode_{};
+  QPointer<QLineEdit> loginCode_;
 };
 
 }  // namespace relay

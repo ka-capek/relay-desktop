@@ -47,6 +47,7 @@ struct RepositorySummary {
   std::optional<QDateTime> addedAt;
   std::optional<QDateTime> latestCommit;
   std::optional<QDateTime> firstCommit;
+  bool firstCommitChecked{};
   bool operator==(const RepositorySummary&) const = default;
 };
 

@@ -158,9 +158,11 @@ ExternalLaunch ExternalApps::terminalLaunch(const QString& directory) {
   return {QStringLiteral("/usr/bin/open"), {QStringLiteral("-a"), QStringLiteral("Terminal"), directory}, directory};
 #elif defined(Q_OS_WIN)
   // Windows Terminal when installed, otherwise a Command Prompt in the folder.
+  // Pass "." instead of the raw path so semicolons in a directory name cannot
+  // be parsed by wt.exe as subcommand separators; workingDirectory sets CWD.
   const auto terminal = expanded(QStringLiteral("%LOCALAPPDATA%/Microsoft/WindowsApps/wt.exe"));
   if (!terminal.isEmpty() && QFileInfo::exists(terminal))
-    return {terminal, {QStringLiteral("-d"), QDir::toNativeSeparators(directory)}, directory};
+    return {terminal, {QStringLiteral("-d"), QStringLiteral(".")}, directory};
   const auto system = qEnvironmentVariable("ComSpec", QStringLiteral("cmd.exe"));
   return {system, {QStringLiteral("/K")}, directory};
 #else

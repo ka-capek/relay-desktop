@@ -51,13 +51,19 @@ QString SshService::shellQuote(const QString& value) {
 std::optional<SshProfile> SshService::normalizeProfile(const SshProfile& profile) {
   SshProfile result = profile;
   result.host = result.host.trimmed().toLower();
-  static const QRegularExpression invalidHost(QStringLiteral("[\\s/\\\\]"));
-  if (result.host.isEmpty() || invalidHost.match(result.host).hasMatch()) return std::nullopt;
+  static const QRegularExpression invalidHost(QStringLiteral(R"([\s/\\[:cntrl:]])"));
+  if (result.host.isEmpty() || result.host.startsWith(u'-') || invalidHost.match(result.host).hasMatch()) {
+    return std::nullopt;
+  }
+  result.user = result.user.trimmed();
+  static const QRegularExpression invalidUser(QStringLiteral(R"([\s[:cntrl:]])"));
+  if (result.user.startsWith(u'-') || invalidUser.match(result.user).hasMatch()) {
+    return std::nullopt;
+  }
   if (result.id.trimmed().isEmpty()) {
     result.id = QStringLiteral("ssh-%1-%2").arg(result.host).arg(QDateTime::currentMSecsSinceEpoch());
   }
   result.label = result.label.trimmed().isEmpty() ? result.host : result.label.trimmed();
-  result.user = result.user.trimmed();
   result.identityFile = result.identityFile.trimmed();
   return result;
 }
@@ -67,6 +73,7 @@ QString SshService::executable() const {
   const QStringList roots{resourcesRoot_.isEmpty() ? QString{} : QDir(resourcesRoot_).filePath(QStringLiteral("git")),
                           sourceRoot_.isEmpty() ? QString{} : QDir(sourceRoot_).filePath(QStringLiteral("runtime/git/win-x64"))};
   for (const auto& root : roots) {
+    if (root.isEmpty()) continue;
     const auto candidate = QDir(root).filePath(QStringLiteral("usr/bin/ssh.exe"));
     if (QFileInfo::exists(candidate)) return candidate;
   }
@@ -111,7 +118,9 @@ SshTestResult SshService::describeResult(const QString& host, const int code, co
     return {false, QStringLiteral("%1 refused the key. Add the matching public key to your account on %1, or choose a different identity.").arg(host)};
   if (contains(QStringLiteral("could not resolve hostname|name or service not known|nodename nor servname")))
     return {false, QStringLiteral("%1 could not be resolved. Check the host name and your network connection.").arg(host)};
-  if (contains(QStringLiteral("host key verification failed|remote host identification has changed")))
+  if (contains(QStringLiteral("remote host identification has changed")))
+    return {false, QStringLiteral("The host key for %1 has changed. Do not continue until you verify the server's fingerprint in a terminal.").arg(host)};
+  if (contains(QStringLiteral("host key verification failed")))
     return {false, QStringLiteral("The host key for %1 is not trusted yet. Connect once with ssh in a terminal to review and accept it.").arg(host)};
   if (contains(QStringLiteral("connection timed out|operation timed out|connection refused")))
     return {false, QStringLiteral("%1 did not answer on the SSH port. Check the port and whether the host is reachable.").arg(host)};
@@ -129,14 +138,15 @@ SshTestResult SshService::testConnection(const SshProfile& profile) const {
   }
   QStringList arguments{QStringLiteral("-T"), QStringLiteral("-o"), QStringLiteral("BatchMode=yes"),
                         QStringLiteral("-o"), QStringLiteral("ConnectTimeout=10"),
-                        QStringLiteral("-o"), QStringLiteral("StrictHostKeyChecking=accept-new")};
+                        QStringLiteral("-o"), QStringLiteral("StrictHostKeyChecking=yes")};
   if (!normalized->identityFile.isEmpty()) {
     arguments.append({QStringLiteral("-i"), normalized->identityFile});
     if (normalized->identitiesOnly) arguments.append({QStringLiteral("-o"), QStringLiteral("IdentitiesOnly=yes")});
   }
   if (normalized->port) arguments.append({QStringLiteral("-p"), QString::number(*normalized->port)});
-  arguments.append(QStringLiteral("%1@%2").arg(normalized->user.isEmpty() ? QStringLiteral("git") : normalized->user,
-                                               normalized->host));
+  arguments.append({QStringLiteral("-l"),
+                    normalized->user.isEmpty() ? QStringLiteral("git") : normalized->user,
+                    QStringLiteral("--"), normalized->host});
   ProcessRequest request{executable(), arguments};
   request.timeoutMilliseconds = 20000;
   try {

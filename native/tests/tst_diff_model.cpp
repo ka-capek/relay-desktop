@@ -144,6 +144,9 @@ class DiffModelTest final : public QObject {
 
     QCOMPARE(model.rowCount(), addedLineCount + 1);
     QVERIFY(model.isHunk(0));
+    QCOMPARE(model.hunkRows(), QList<int>({0}));
+    QCOMPARE(model.widestText(), QStringView{u"@@ -0,0 +1,100000 @@"});
+    QCOMPARE(model.maximumNewLine(), 100'000);
     const relay::DiffLine first = model.lineAt(1);
     const relay::DiffLine middle = model.lineAt(50'000);
     const relay::DiffLine last = model.lineAt(addedLineCount);
@@ -151,6 +154,20 @@ class DiffModelTest final : public QObject {
     QCOMPARE(middle.newLine, QStringLiteral("50000"));
     QCOMPARE(last.newLine, QStringLiteral("100000"));
     QCOMPARE(last.text, QStringLiteral("+100000"));
+  }
+
+  void marksNonHunkNoticesAsMetadataWithoutLineNumbers() {
+    relay::DiffModel model;
+    model.setDiff(QStringLiteral("Binary file — preview unavailable"));
+    QCOMPARE(model.rowCount(), 1);
+    const relay::DiffLine row = model.lineAt(0);
+    QCOMPARE(row.oldLine, QString{});
+    QCOMPARE(row.newLine, QString{});
+    QCOMPARE(row.text, QStringLiteral("Binary file — preview unavailable"));
+    QVERIFY(model.index(0, relay::DiffModel::textColumn)
+                .data(Qt::AccessibleTextRole)
+                .toString()
+                .startsWith(QStringLiteral("Diff metadata:")));
   }
 };
 

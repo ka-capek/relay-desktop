@@ -172,7 +172,7 @@ QList<RepositorySummary> sortRepositories(
     const auto leftDate = dateFor(left);
     const auto rightDate = dateFor(right);
     if (leftDate.has_value() != rightDate.has_value()) return leftDate.has_value();
-    if (leftDate && rightDate && *leftDate != *rightDate) return (*leftDate - *rightDate) * sign < 0;
+    if (leftDate && rightDate && *leftDate != *rightDate) return sign > 0 ? (*leftDate < *rightDate) : (*leftDate > *rightDate);
     return compareByName(left, right, collator) < 0;
   });
   return sorted;

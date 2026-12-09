@@ -400,11 +400,11 @@ void HistoryCommitItemDelegate::paint(QPainter* painter,
   if (width > 480) column(std::clamp(width / 6, 80, 140), author, metaFont, token.muted, Qt::AlignLeft);
 
   int left = commitRect.left() + 10 + graphWidth;
-  if (!refs.isEmpty()) {
+  if (!refs.isEmpty() && left < right) {
     // Branch and tag chips precede the message, as in `git log --oneline --decorate`.
     const QFont tagFont = rowFont(option, theme::Metrics::textBadge, QFont::DemiBold);
     const QFontMetrics metrics{tagFont};
-    const int limit = left + std::max(80, (right - left) / 2);
+    const int limit = std::min(right, left + std::max(80, (right - left) / 2));
     const QColor refColor = graph ? theme::branchColor(graph->color) : token.green;
     for (qsizetype i = 0; i < refs.size(); ++i) {
       QString ref = refs.at(i);
@@ -412,11 +412,14 @@ void HistoryCommitItemDelegate::paint(QPainter* painter,
       const int chipWidth = metrics.horizontalAdvance(ref) + 10;
       if (left + chipWidth > limit) {
         const auto more = QStringLiteral("+%1").arg(refs.size() - i);
-        painter->setFont(tagFont);
-        painter->setPen(token.muted);
-        painter->drawText(QRect{left, commitRect.top(), metrics.horizontalAdvance(more) + 2, commitRect.height()},
-                          textFlags(Qt::AlignLeft | Qt::AlignVCenter), more);
-        left += metrics.horizontalAdvance(more) + 8;
+        const int moreWidth = metrics.horizontalAdvance(more) + 2;
+        if (left + moreWidth <= right) {
+          painter->setFont(tagFont);
+          painter->setPen(token.muted);
+          painter->drawText(QRect{left, commitRect.top(), moreWidth, commitRect.height()},
+                            textFlags(Qt::AlignLeft | Qt::AlignVCenter), more);
+          left += moreWidth + 6;
+        }
         break;
       }
       const QRect chip{left, commitRect.center().y() - 8, chipWidth, 16};
@@ -443,8 +446,7 @@ QSize HistoryCommitItemDelegate::sizeHint(const QStyleOptionViewItem& option,
   const auto* model = dynamic_cast<const HistoryCommitListModel*>(index.model());
   const auto* graph = model ? model->graphRowAt(index.row()) : nullptr;
   const bool startsDay = !graph && index.data(HistoryCommitListModel::startsDayGroupRole).toBool();
-  return {graph ? std::max(option.rect.width(), model->graphLanes() * historyLaneWidth + 320) : option.rect.width(),
-          (startsDay ? dayHeaderHeight : 0) + historyRowHeight};
+  return {option.rect.width(), (startsDay ? dayHeaderHeight : 0) + historyRowHeight};
 }
 
 CommitFileItemDelegate::CommitFileItemDelegate(QObject* parent)

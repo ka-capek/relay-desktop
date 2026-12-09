@@ -71,7 +71,7 @@ QString defaultSourceRoot() {
 #ifdef RELAY_SOURCE_DIR
   return QStringLiteral(RELAY_SOURCE_DIR);
 #else
-  return QDir::currentPath();
+  return {};
 #endif
 }
 
@@ -166,9 +166,18 @@ RelayController::RelayController(RelayControllerConfig config, QObject* parent)
   qRegisterMetaType<GitHubLoginProgress>();
   qRegisterMetaType<SshTestResult>();
   qRegisterMetaType<QList<EmailChoice>>();
+  alive_->controller = this;
 }
 
-RelayController::~RelayController() { loginCanceled_->store(true); }
+RelayController::~RelayController() {
+  loginCanceled_->store(true);
+  {
+    std::lock_guard<std::mutex> lock(alive_->mutex);
+    alive_->controller = nullptr;
+  }
+  // ~QThreadPool would wait for every task without limit.
+  if (!workerPool_->waitForDone(5000)) static_cast<void>(workerPool_.release());
+}
 
 void RelayController::cancelAccountConnection() { loginCanceled_->store(true); }
 
@@ -358,8 +367,8 @@ void RelayController::synchronizeAccounts() {
 }
 
 void RelayController::connectAccount() {
-  if (accountMutationActive_) {
-    emit operationFailed(QStringLiteral("connect-account"), QStringLiteral("Finish the current account operation first."));
+  if (accountMutationActive_ || repositoryMutationActive_) {
+    emit operationFailed(QStringLiteral("connect-account"), QStringLiteral("Wait for the current operation to finish."));
     return;
   }
   ++accountGeneration_;
@@ -367,17 +376,20 @@ void RelayController::connectAccount() {
   const auto canceled = loginCanceled_;
   const auto auth = auth_;
   const auto operationGate = config_.operationGate;
-  QPointer<RelayController> guard(this);
+  const auto alive = alive_;
   runAsync<bool>(
       QStringLiteral("connect-account"),
-      [auth, operationGate, guard, canceled] {
+      [auth, operationGate, alive, canceled] {
         invokeGate(operationGate, QStringLiteral("connect-account"), {});
-        auth->login([guard](const GitHubLoginProgress& progress) {
-          if (!guard) return;
+        auth->login([alive, canceled](const GitHubLoginProgress& progress) {
+          if (canceled->load()) return;
+          std::lock_guard<std::mutex> lock(alive->mutex);
+          if (!alive->controller) return;
+          auto* receiver = alive->controller;
           QMetaObject::invokeMethod(
-              guard,
-              [guard, progress] {
-                if (guard) emit guard->loginProgress(progress);
+              receiver,
+              [receiver, progress, canceled] {
+                if (!canceled->load()) emit receiver->loginProgress(progress);
               },
               Qt::QueuedConnection);
         }, canceled);
@@ -529,13 +541,13 @@ void RelayController::setAccountSigningKey(const QString& accountId, const QStri
       return;
     }
   }
-  const auto previous = iterator->signingKey;
   iterator->signingKey = path.isEmpty() ? QString{} : QDir::cleanPath(path);
   try {
     persistState();
     publishState();
   } catch (const std::exception& error) {
-    iterator->signingKey = previous;
+    // persistState() already restored state_ = persistedState_, which freed
+    // the detached accounts buffer that iterator pointed into.
     emit operationFailed(QStringLiteral("account-signing"), QString::fromUtf8(error.what()));
   }
 }
@@ -543,9 +555,16 @@ void RelayController::setAccountSigningKey(const QString& accountId, const QStri
 void RelayController::invalidateRepositoryRequests() {
   ++diffGeneration_;
   ++historyGeneration_;
+  ++searchGeneration_;
   ++detailGeneration_;
+  ++comparisonGeneration_;
+  ++comparisonDiffGeneration_;
   ++commitDiffGeneration_;
   ++conflictFileGeneration_;
+  ++rebasePlanGeneration_;
+  ++unpublishedGeneration_;
+  ++originTagsGeneration_;
+  ++pullRequestGeneration_;
 }
 
 void RelayController::openRepository(const QString& repositoryPath) {
@@ -626,6 +645,7 @@ void RelayController::requestHistory(const int skip, const int limit, const QStr
   if (!currentRepository_) return;
   const auto repositoryPath = currentRepository_->path;
   const auto generation = ++historyGeneration_;
+  ++searchGeneration_;
   const auto git = git_;
   const auto operationGate = config_.operationGate;
   const bool graph = state_.preferences.graphHistory;
@@ -712,7 +732,7 @@ Account RelayController::commitIdentity() const {
 void RelayController::commit(const QStringList& files, const QString& summary,
                              const QString& description, const QString& accountId, const QString& coAuthorText) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("commit"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -755,7 +775,7 @@ QString RelayController::sshCommand(const QString& repositoryPath, const QString
 
 void RelayController::fetchOrigin(const QString& accountId, const bool allBranches) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("fetch"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -796,7 +816,7 @@ void RelayController::fetchOrigin(const QString& accountId, const bool allBranch
 
 void RelayController::pullOrigin(const QString& accountId) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("pull"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -839,7 +859,7 @@ void RelayController::pullOrigin(const QString& accountId) {
 
 void RelayController::pushOrigin(const QString& accountId, const QString& forceExpected) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("push"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -937,6 +957,7 @@ void RelayController::openRepositoryIn(const ExternalTarget target) {
 void RelayController::listOriginTags(const QString& accountId) {
   if (!currentRepository_) return;
   const auto path = currentRepository_->path;
+  const auto generation = ++originTagsGeneration_;
   const auto* selected = account(accountId, path);
   const auto selectedAccount = selected ? std::optional<Account>(*selected) : std::nullopt;
   const auto profile = valueNamed(state_.sshProfiles, resolvedSshProfileId(path));
@@ -948,8 +969,11 @@ void RelayController::listOriginTags(const QString& accountId) {
         const auto credentials = originCredentials(*git, *auth, *ssh, path, false, selectedAccount, profile);
         return git->listOriginTags(path, credentials.token, credentials.handle, credentials.sshCommand);
       },
-      [this, path](QList<QPair<QString, QString>> tags) { emit originTagsReady(path, tags); },
-      [this, path] { return currentRepository_ && currentRepository_->path == path; });
+      [this, generation, path](QList<QPair<QString, QString>> tags) {
+        if (generation != originTagsGeneration_ || !currentRepository_ || currentRepository_->path != path) return;
+        emit originTagsReady(path, tags);
+      },
+      [this, generation, path] { return generation == originTagsGeneration_ && currentRepository_ && currentRepository_->path == path; });
 }
 
 void RelayController::pushOriginTag(const QString& accountId, const QString& tag) {
@@ -991,26 +1015,34 @@ void RelayController::deleteOriginTag(const QString& accountId, const QString& t
 void RelayController::planRebase(const QString& onto) {
   if (!currentRepository_) return;
   const auto path = currentRepository_->path;
+  const auto generation = ++rebasePlanGeneration_;
   const auto git = git_;
   runAsync<RebasePlan>(QStringLiteral("plan-rebase"),
       [git, path, onto] { return git->planRebase(path, onto); },
-      [this, path](RebasePlan plan) { emit rebasePlanReady(path, plan); },
-      [this, path] { return currentRepository_ && currentRepository_->path == path; });
+      [this, generation, path](RebasePlan plan) {
+        if (generation != rebasePlanGeneration_ || !currentRepository_ || currentRepository_->path != path) return;
+        emit rebasePlanReady(path, plan);
+      },
+      [this, generation, path] { return generation == rebasePlanGeneration_ && currentRepository_ && currentRepository_->path == path; });
 }
 
 void RelayController::requestUnpublishedCommits() {
   if (!currentRepository_) return;
   const auto path = currentRepository_->path;
+  const auto generation = ++unpublishedGeneration_;
   const auto git = git_;
   runAsync<QList<UnpublishedCommit>>(QStringLiteral("unpublished-commits"),
       [git, path] { return git->readUnpublishedCommits(path); },
-      [this, path](QList<UnpublishedCommit> commits) { emit unpublishedCommitsReady(path, commits); },
-      [this, path] { return currentRepository_ && currentRepository_->path == path; });
+      [this, generation, path](QList<UnpublishedCommit> commits) {
+        if (generation != unpublishedGeneration_ || !currentRepository_ || currentRepository_->path != path) return;
+        emit unpublishedCommitsReady(path, commits);
+      },
+      [this, generation, path] { return generation == unpublishedGeneration_ && currentRepository_ && currentRepository_->path == path; });
 }
 
 void RelayController::rewriteUnpublishedCommits(const QList<CommitRewriteStep>& steps) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("repository-action"), tr("Wait for the current Git operation to finish."));
     return;
   }
@@ -1060,6 +1092,7 @@ void RelayController::openPullRequest(const QString& accountId) {
   }
   const auto* selected = account(accountId, repositoryPath);
   const auto selectedAccount = selected ? std::optional<Account>(*selected) : std::nullopt;
+  const auto generation = ++pullRequestGeneration_;
   const auto auth = auth_;
   const auto api = github_;
   const auto repository = *github;
@@ -1071,15 +1104,22 @@ void RelayController::openPullRequest(const QString& accountId) {
         const auto token = auth->accountToken(selectedAccount->handle);
         return api->openPullRequestUrl(token, selectedAccount->handle, repository, branch);
       },
-      [this, repositoryPath, repository, branch](QString existing) {
+      [this, generation, repositoryPath, repository, branch](QString existing) {
+        if (generation != pullRequestGeneration_ || !currentRepository_ ||
+            currentRepository_->path != repositoryPath || currentRepository_->branch != branch)
+          return;
         if (existing.isEmpty()) emit pullRequestReady(repositoryPath, GitHubApi::pullRequestCreationUrl(repository, branch), false);
         else emit pullRequestReady(repositoryPath, existing, true);
+      },
+      [this, generation, repositoryPath, branch] {
+        return generation == pullRequestGeneration_ && currentRepository_ &&
+               currentRepository_->path == repositoryPath && currentRepository_->branch == branch;
       });
 }
 
 void RelayController::deleteOriginBranch(const QString& accountId, const QString& branch, const QString& expected) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("delete-remote-branch"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -1113,7 +1153,7 @@ void RelayController::deleteOriginBranch(const QString& accountId, const QString
 
 void RelayController::switchBranch(const QString& branch) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("switch-branch"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -1140,7 +1180,7 @@ void RelayController::switchBranch(const QString& branch) {
 
 void RelayController::createBranch(const QString& branch, const QString& startPoint) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("create-branch"), QStringLiteral("Wait for the current Git operation to finish."));
     return;
   }
@@ -1168,7 +1208,7 @@ void RelayController::createBranch(const QString& branch, const QString& startPo
 void RelayController::executeRepositoryAction(const RepositoryAction action, const QString& target,
                                                const QStringList& paths) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("repository-action"), tr("Wait for the current Git operation to finish."));
     return;
   }
@@ -1225,7 +1265,7 @@ void RelayController::requestConflictFile(const QString& filePath) {
 void RelayController::saveConflictResolution(const QString& filePath, const QString& contentHash,
                                              const QString& content) {
   if (!currentRepository_) return;
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("repository-action"), tr("Wait for the current Git operation to finish."));
     return;
   }
@@ -1318,7 +1358,7 @@ void RelayController::publishRepository(const QString& name, const QString& desc
 }
 
 void RelayController::createLocalRepository(const QString& destinationPath) {
-  if (repositoryMutationActive_) {
+  if (repositoryMutationActive_ || accountMutationActive_) {
     emit operationFailed(QStringLiteral("create-repository"), tr("Wait for the current Git operation to finish before creating a repository."));
     return;
   }
@@ -1445,7 +1485,7 @@ void RelayController::scanFolder(const QString& folderPath) {
 void RelayController::backfillRepositoryMetadata() {
   QStringList pending;
   for (const auto& repository : state_.repositories)
-    if (!repository.firstCommit) pending.push_back(repository.path);
+    if (!repository.firstCommit && !repository.firstCommitChecked) pending.push_back(repository.path);
   if (pending.isEmpty()) return;
   const auto git = git_;
   const auto operationGate = config_.operationGate;
@@ -1471,6 +1511,7 @@ void RelayController::backfillRepositoryMetadata() {
                                     });
                                 if (value == payload.summaries.cend()) continue;
                                 repository.firstCommit = value->firstCommit;
+                                repository.firstCommitChecked = true;
                                 repository.latestCommit = value->latestCommit;
                                 repository.branch = value->branch;
                                 repository.changes = value->changes;
@@ -1689,6 +1730,7 @@ void RelayController::setRepositorySshProfile(const QString& repositoryPath,
 }
 
 void RelayController::testSshProfile(const SshProfile& profile) {
+  const auto generation = ++sshTestGeneration_;
   const auto ssh = ssh_;
   const auto operationGate = config_.operationGate;
   runAsync<SshTestResult>(QStringLiteral("ssh-test"),
@@ -1696,9 +1738,11 @@ void RelayController::testSshProfile(const SshProfile& profile) {
                             invokeGate(operationGate, QStringLiteral("ssh-test"), profile.host);
                             return ssh->testConnection(profile);
                           },
-                          [this](SshTestResult result) {
+                          [this, generation](SshTestResult result) {
+                            if (generation != sshTestGeneration_) return;
                             emit sshTestFinished(std::move(result));
-                          });
+                          },
+                          [this, generation] { return generation == sshTestGeneration_; });
 }
 
 }  // namespace relay
