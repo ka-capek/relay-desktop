@@ -174,6 +174,10 @@ account-repository lookup may publish success or failure. Changing the dialog's
 account clears its previous repository selection before requesting another
 list. `runAsync` checks optional freshness predicates before reading a future
 and unwraps `QUnhandledException` so service error messages survive QtConcurrent.
+Workers run on the controller's own `QThreadPool` and capture only service
+handles and the `alive_` handle, never the controller. Its destructor waits up
+to 5 seconds and then releases a still-busy pool, so quitting during a long
+clone or a stalled forge request does not hang.
 
 ### 5.1 Historical native continuation and review, 2026-09-06
 

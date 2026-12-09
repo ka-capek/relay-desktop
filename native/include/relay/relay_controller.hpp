@@ -230,7 +230,7 @@ class RelayController final : public QObject {
               watcher->deleteLater();
               emit busyChanged(operation, false);
             });
-    watcher->setFuture(QtConcurrent::run(&workerPool_, std::forward<Work>(work)));
+    watcher->setFuture(QtConcurrent::run(workerPool_.get(), std::forward<Work>(work)));
   }
 
   void persistState();
@@ -251,7 +251,11 @@ class RelayController final : public QObject {
   };
 
   RelayControllerConfig config_;
-  QThreadPool workerPool_;
+  // Workers capture service handles and alive_, never the controller, so a
+  // task still blocked when the controller goes (a forge request, a long
+  // clone) may outlive it: the destructor waits briefly, then lets it finish
+  // on its own rather than holding up quitting.
+  std::unique_ptr<QThreadPool> workerPool_{std::make_unique<QThreadPool>()};
   std::shared_ptr<AliveState> alive_{std::make_shared<AliveState>()};
   std::unique_ptr<RelayStore> store_;
   std::shared_ptr<GitService> git_;

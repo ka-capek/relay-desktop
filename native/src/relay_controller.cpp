@@ -175,7 +175,8 @@ RelayController::~RelayController() {
     std::lock_guard<std::mutex> lock(alive_->mutex);
     alive_->controller = nullptr;
   }
-  workerPool_.waitForDone(5000);
+  // ~QThreadPool would wait for every task without limit.
+  if (!workerPool_->waitForDone(5000)) static_cast<void>(workerPool_.release());
 }
 
 void RelayController::cancelAccountConnection() { loginCanceled_->store(true); }
