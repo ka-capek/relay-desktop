@@ -271,6 +271,21 @@ class GitServiceTest final : public QObject {
     QCOMPARE(service.readRepository(root.path()).branch, QStringLiteral("main"));
   }
 
+  void failedCloneReportsTheErrorWithoutProgress() {
+    QTemporaryDir root;
+    relay::GitService service;
+    try {
+      static_cast<void>(service.cloneRepository(root.filePath(QStringLiteral("missing")),
+                                                root.filePath(QStringLiteral("clone"))));
+      QFAIL("Cloning a missing repository succeeded.");
+    } catch (const relay::ProcessError& error) {
+      QVERIFY2(!error.qMessage().contains(QStringLiteral("Cloning into")), qPrintable(error.qMessage()));
+      QVERIFY2(!error.qMessage().startsWith(QStringLiteral("fatal")), qPrintable(error.qMessage()));
+      // Git words this differently per platform; it always names the source.
+      QVERIFY2(error.qMessage().contains(QStringLiteral("missing")), qPrintable(error.qMessage()));
+    }
+  }
+
   void pullsFastForwardAndPreservesDivergentCommits() {
     QTemporaryDir root;
     const auto upstream = root.filePath(QStringLiteral("upstream"));

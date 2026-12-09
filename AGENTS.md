@@ -14,7 +14,10 @@ Commit `ca05c2b` passed the pinned Qt macOS and Windows CI jobs, including the
 macOS source installer, in run 34118316989. Linux x64 was added on 2026-11-12
 at the owner's request (section 5.4); its build, tests (including the keyring
 round trip), source installer and archive first passed for commit `0a7e197`
-in run 43291997133. It has not been used on a real desktop session yet.
+in run 43291997133. The first real desktop use was the `v0.6.2` archive on
+2026-12-01, on what the owner believes is a default Ubuntu desktop (version and
+X11/Wayland session not recorded): installation and GitHub sign-in worked,
+after 0.6.2 fixed the device code never reaching the login dialog.
 
 ## 1. Product Definition
 
@@ -105,7 +108,7 @@ must also be checked manually.
 - Public repository: <https://github.com/ka-capek/relay-desktop>
 - Default branch: `main`
 - Version: `project(RelayNative VERSION ...)` in `CMakeLists.txt`, currently
-  `0.6.2`. CI names installers from it.
+  `0.6.3`. CI names installers from it.
 - `v0.5.1` to `v0.5.5` were prereleases. On 2026-10-12 the owner chose to
   publish `v0.6.0` as the first full (non-pre) release, knowing it is unsigned
   and that macOS still needs external Git. It still does not satisfy the strict
@@ -208,7 +211,7 @@ Native behavior recorded in that review:
   significant trailing whitespace. Untracked text previews are limited to
   2 MiB; the process runner fails on output overflow rather than silently
   returning a truncated successful result. Git operations time out after
-  120 seconds.
+  120 seconds, except network transfers (section 12.7).
 - Authentication discovers bundled `gh` first. Missing/invalid/expired CLI
   account responses preserve existing settings. Login is cancellable and
   bounded to 15 minutes. SSH does not require a GitHub OAuth token. The
@@ -1076,6 +1079,19 @@ The controller and service validate:
 - Destination does not already exist.
 
 After a successful clone, Relay fully reads and remembers the new repository.
+
+Clone, fetch and push (`--progress` on each) go through
+`GitService::runGitTransfer()`: no total time limit, because a large
+repository on a slow connection or a Windows disk scanned by Defender can take
+any amount of time, but `ProcessRequest::idleTimeoutMilliseconds` stops Git
+after 120 seconds without any output. Git's progress meter writes at least once
+a second while it transfers, resolves deltas or checks out files (a 186-second
+clone of `cli/cli` on 2026-12-07 was never silent for more than 1.2 s), so only
+a stalled connection or an invisible prompt hits the limit. Errors drop the
+progress lines and `Cloning into` before the usual `fatal:` cleanup. A clone
+stopped this way can leave its partial folder behind; Relay does not delete it.
+Before 2026-12-07 these commands had the fixed 120-second limit, and cloning a
+larger repository on Windows failed with "git timed out.".
 
 ### 12.8 Branch switching
 

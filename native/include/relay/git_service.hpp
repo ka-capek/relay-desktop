@@ -150,6 +150,13 @@ class GitService final {
   [[nodiscard]] QString runGitWithoutRepository(
       const QStringList& arguments, const QProcessEnvironment& overrides = {},
       const QString& workingDirectory = {}) const;
+  // A network transfer (clone, fetch, push). Its arguments must ask Git for
+  // --progress: there is no total time limit, only one for silence, because a
+  // large repository on a slow connection or disk can take any amount of time.
+  // Without a repository path it runs in workingDirectory.
+  [[nodiscard]] QString runGitTransfer(const QString& repositoryPath, const QStringList& arguments,
+                                       const QProcessEnvironment& overrides,
+                                       const QString& workingDirectory = {}) const;
   [[nodiscard]] QString runGitOrEmpty(const QString& repositoryPath,
                                       const QStringList& arguments) const;
   [[nodiscard]] QString assertCommitInRepository(const QString& repositoryPath,
