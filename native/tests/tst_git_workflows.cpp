@@ -11,6 +11,8 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <chrono>
+
 namespace {
 using relay::RepositoryAction;
 const relay::Account identity{.name = QStringLiteral("Relay Test"), .email = QStringLiteral("test@example.com")};
@@ -685,6 +687,9 @@ class GitWorkflowsTest final : public QObject {
 };
 int main(int argc, char** argv) {
   QCoreApplication application(argc, argv);
+  // Generous on loaded CI runners; a passing wait returns immediately. A
+  // Windows runner once needed 5.2 s for the 5-second default (run 48324902431).
+  QTest::defaultTryTimeout.store(std::chrono::milliseconds{30000});
   GitWorkflowsTest test;
   return relay::test::execSharded(&test, argc, argv);
 }
