@@ -164,6 +164,12 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+  if (loginDialog_) {
+    loginDialog_->reject();
+  }
+  if (historyFocus_ && historyFocus_->isChecked()) {
+    setHistoryFocus(false);
+  }
   saveLayout();
   QMainWindow::closeEvent(event);
 }
@@ -192,12 +198,15 @@ void MainWindow::restoreLayout(const QJsonObject& layout, const bool includeWind
 
 void MainWindow::saveLayout() {
   layoutTimer_->stop();
+  if (historyFocus_ && historyFocus_->isChecked()) return;
   if (layoutRestored_) controller_->saveLayout(captureLayout());
 }
 
 bool MainWindow::event(QEvent* event) {
   if (event->type() == QEvent::WindowActivate && appState_.preferences.refreshOnFocus && repository_ && busyOperations_.isEmpty()) {
     controller_->refreshRepository();
+  } else if (event->type() == QEvent::WindowStateChange && historyFocus_ && historyFocus_->isChecked() && !isFullScreen()) {
+    setHistoryFocus(false);
   }
   return QMainWindow::event(event);
 }
@@ -306,7 +315,8 @@ void MainWindow::buildMenus() {
   view->addSeparator();
   view->addAction(tr("Actual Size"), QKeySequence(tr("Ctrl+0")), this, [this] { setFont(theme::bodyFont()); });
   view->addAction(tr("Toggle Full Screen"), QKeySequence::FullScreen, this, [this] {
-    isFullScreen() ? showNormal() : showFullScreen();
+    if (historyFocus_ && historyFocus_->isChecked()) setHistoryFocus(false);
+    else isFullScreen() ? showNormal() : showFullScreen();
   });
   view->addSeparator();
   auto* resetLayout = view->addAction(tr("Reset Layout"), this, [this] {
@@ -543,6 +553,9 @@ QWidget* MainWindow::buildSidebar(QWidget* parent) {
     controller_->setRepositoryOrder(appState_.repositoryOrder.mode, direction);
   });
   connect(repositoryList_, &QListView::activated, this, [this](const QModelIndex& index) {
+    // Mouse clicks already fire clicked(); handle keyboard activation here
+    // without launching a duplicate openRepository on single-click desktops or double-click.
+    if (QApplication::mouseButtons() != Qt::NoButton) return;
     if (const auto* repository = repositoryModel_->repositoryAt(index.row()))
       controller_->openRepository(repository->path);
   });
@@ -952,6 +965,7 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
     if (!highlight) historySearchTimer_->start();
   });
   connect(historyModel_, &QAbstractItemModel::modelReset, this, &MainWindow::updateHistoryMatches);
+  connect(historyModel_, &QAbstractItemModel::dataChanged, this, &MainWindow::updateHistoryMatches);
   connect(historyModel_, &QAbstractItemModel::rowsInserted, this, &MainWindow::updateHistoryMatches);
   // Typing in highlight mode brings the first match into view.
   connect(historySearch_, &QLineEdit::textChanged, this, [this] {
@@ -1038,6 +1052,7 @@ void MainWindow::connectController() {
     rebase->setObjectName(QStringLiteral("pullRebaseButton"));
     box.setDefaultButton(merge);
     box.exec();
+    if (!repository_ || repository_->path != path) return;
     if (box.clickedButton() == merge) controller_->executeRepositoryAction(RepositoryAction::mergeBranch, upstream);
     else if (box.clickedButton() == rebase) {
       preconfirmedRebase_ = upstream;
@@ -1059,7 +1074,8 @@ void MainWindow::connectController() {
           QMessageBox::Ok | QMessageBox::Cancel, this);
       box.setObjectName(QStringLiteral("rebaseDialog"));
       box.setDefaultButton(QMessageBox::Cancel);
-      if (box.exec() == QMessageBox::Ok) controller_->executeRepositoryAction(RepositoryAction::rebaseBranch, plan.onto);
+      if (box.exec() == QMessageBox::Ok && repository_ && repository_->path == path)
+        controller_->executeRepositoryAction(RepositoryAction::rebaseBranch, plan.onto);
       return;
     }
     QMessageBox box(QMessageBox::Warning, tr("Rebase current branch"),
@@ -1075,11 +1091,13 @@ void MainWindow::connectController() {
     auto* merge = box.addButton(tr("Merge instead"), QMessageBox::AcceptRole);
     box.setDefaultButton(QMessageBox::Cancel);
     box.exec();
+    if (!repository_ || repository_->path != path) return;
     if (box.clickedButton() == merge) {
       controller_->executeRepositoryAction(RepositoryAction::mergeBranch,
           plan.onto.startsWith(QStringLiteral("refs/heads/")) ? plan.onto.mid(11) : plan.onto);
     } else if (box.clickedButton() == rewrite) {
       forcePushOfferPath_ = path;
+      forcePushOfferReady_ = false;
       controller_->executeRepositoryAction(RepositoryAction::rebasePublished, plan.onto);
     }
   });
@@ -1105,7 +1123,8 @@ void MainWindow::connectController() {
     remove->setObjectName(QStringLiteral("deleteOriginTagButton"));
     box.setDefaultButton(QMessageBox::Cancel);
     box.exec();
-    if (box.clickedButton() == remove) controller_->deleteOriginTag(currentAccountId(), name, expected);
+    if (box.clickedButton() == remove && repository_ && repository_->path == path)
+      controller_->deleteOriginTag(currentAccountId(), name, expected);
   });
   connect(controller_, &RelayController::editorsDetected, this, [this](const QList<QPair<QString, QString>>& editors) {
     editors_ = editors;
@@ -1142,15 +1161,19 @@ void MainWindow::connectController() {
         commitSummary_->setText(summary);
         commitDescription_->setPlainText(description);
       } else showNotice(tr("Commit undone. Your existing draft message was kept."));
-    } else if (!commitDrafts_.contains(path) || (commitDrafts_.value(path).first.isEmpty() && commitDrafts_.value(path).second.isEmpty())) {
-      commitDrafts_.insert(path, {summary, description});
+    } else if (!commitDrafts_.contains(path) || (commitDrafts_.value(path).summary.isEmpty() && commitDrafts_.value(path).description.isEmpty())) {
+      auto draft = commitDrafts_.value(path);
+      draft.summary = summary;
+      draft.description = description;
+      commitDrafts_.insert(path, std::move(draft));
     }
   });
   connect(controller_, &RelayController::stateChanged, this, &MainWindow::applyState);
   connect(controller_, &RelayController::currentRepositoryChanged, this, &MainWindow::applyRepository);
   connect(controller_, &RelayController::repositoryClosed, this, [this] {
+    if (historyFocus_ && historyFocus_->isChecked()) setHistoryFocus(false);
     if (compareDialog_) compareDialog_->close();
-    if (repository_) commitDrafts_.insert(repository_->path, {commitSummary_->text(), commitDescription_->toPlainText()});
+    if (repository_) commitDrafts_.insert(repository_->path, {commitSummary_->text(), commitDescription_->toPlainText(), commitCoAuthors_->text()});
     repository_.reset();
     applyState(controller_->state());
     updateWorkflowActions();
@@ -1192,7 +1215,10 @@ void MainWindow::connectController() {
           });
   connect(controller_, &RelayController::historySearchReady, this,
           [this](const QString& repositoryPath, const QString& query, const QList<HistoryCommit>& commits, const bool truncated) {
-            if (!repository_ || repository_->path != repositoryPath || query != historySearch_->text().trimmed()) return;
+            if (!repository_ || repository_->path != repositoryPath ||
+                historyModel_->searchMode() != HistoryCommitListModel::SearchMode::filter ||
+                query != historySearch_->text().trimmed())
+              return;
             historyModel_->showSearchResults(commits);
             clearCommitDetail();
             if (truncated) showNotice(tr("Showing the newest %1 matching commits.").arg(commits.size()));
@@ -1255,14 +1281,10 @@ void MainWindow::connectController() {
   });
   connect(controller_, &RelayController::busyChanged, this, [this](const QString& operation, const bool busy) {
     // After a confirmed rewrite of published commits finishes (possibly after
-    // conflicts), offer the lease-protected force push once.
+    // conflicts), mark the offer ready and trigger it once post-rebase reads settle.
     if (!busy && operation == QStringLiteral("repository-action") && !forcePushOfferPath_.isEmpty() && repository_ &&
         repository_->path == forcePushOfferPath_ && repository_->pendingOperation.isEmpty()) {
-      forcePushOfferPath_.clear();
-      // Deferred: this operation still counts as busy until the handler ends.
-      QTimer::singleShot(0, this, [this] {
-        if (repository_ && repository_->ahead > 0 && repository_->behind > 0 && canForcePush()) confirmForcePush();
-      });
+      forcePushOfferReady_ = true;
     }
     // "Push first" from the pull request prompt: continue only if the push
     // left nothing unpushed. A failed push has already reported its error.
@@ -1274,10 +1296,12 @@ void MainWindow::connectController() {
     if (operation == QStringLiteral("connect-account")) {
       if (busy && !loginDialog_) {
         lastOpenedDeviceCode_.clear();
-        loginDialog_ = new QDialog(this);
+        QWidget* dialogParent = QApplication::activeModalWidget();
+        if (!dialogParent) dialogParent = this;
+        loginDialog_ = new QDialog(dialogParent);
         loginDialog_->setObjectName(QStringLiteral("loginDialog"));
         loginDialog_->setWindowTitle(tr("Connect GitHub account"));
-        loginDialog_->setWindowModality(Qt::WindowModal);
+        loginDialog_->setWindowModality(Qt::ApplicationModal);
         auto* layout = new QVBoxLayout(loginDialog_);
         auto* label = new QLabel(tr("Enter this code in your browser to connect your GitHub account."), loginDialog_);
         label->setWordWrap(true);
@@ -1307,6 +1331,15 @@ void MainWindow::connectController() {
     if (busy) ++busyOperations_[operation];
     else if (busyOperations_.value(operation) <= 1) busyOperations_.remove(operation);
     else --busyOperations_[operation];
+    if (forcePushOfferReady_ && busyOperations_.isEmpty()) {
+      const auto offerPath = std::exchange(forcePushOfferPath_, QString{});
+      forcePushOfferReady_ = false;
+      QTimer::singleShot(0, this, [this, offerPath] {
+        if (repository_ && repository_->path == offerPath && repository_->ahead > 0 &&
+            repository_->behind > 0 && canForcePush())
+          confirmForcePush();
+      });
+    }
     branchPicker_->setEnabled(repository_.has_value() && busyOperations_.isEmpty());
     updateHistoryBranchActions();
     createBranchAction_->setEnabled(repository_.has_value() && busyOperations_.isEmpty());
@@ -1315,10 +1348,14 @@ void MainWindow::connectController() {
     syncButton_->setEnabled(repository_.has_value() && busyOperations_.isEmpty());
     commitButton_->setEnabled(commitButton_->isEnabled() && busyOperations_.isEmpty());
     updateStatus();
-    if (!busy && operation == QStringLiteral("accounts") && accountConnectionPending_)
+    if (!busy && operation == QStringLiteral("accounts") && accountConnectionPending_ &&
+        !busyOperations_.contains(QStringLiteral("connect-account")))
       accountConnectionPending_ = false;
-    commitSummary_->setEnabled(!busyOperations_.contains(QStringLiteral("commit")) && !busyOperations_.contains(QStringLiteral("repository-action")));
-    commitDescription_->setEnabled(!busyOperations_.contains(QStringLiteral("commit")) && !busyOperations_.contains(QStringLiteral("repository-action")));
+    const bool commitEditable = !busyOperations_.contains(QStringLiteral("commit")) &&
+                                !busyOperations_.contains(QStringLiteral("repository-action"));
+    commitSummary_->setEnabled(commitEditable);
+    commitDescription_->setEnabled(commitEditable);
+    commitCoAuthors_->setEnabled(commitEditable);
     updateCommitAction();
     updateWorkflowActions();
   });
@@ -1423,10 +1460,11 @@ void MainWindow::applyState(const AppState& state) {
 void MainWindow::applyRepository(const Repository& repository) {
   const auto sameRepository = repository_ && repository_->path == repository.path;
   if (!sameRepository) {
-    if (repository_) commitDrafts_.insert(repository_->path, {commitSummary_->text(), commitDescription_->toPlainText()});
+    if (repository_) commitDrafts_.insert(repository_->path, {commitSummary_->text(), commitDescription_->toPlainText(), commitCoAuthors_->text()});
     const auto draft = commitDrafts_.value(repository.path);
-    commitSummary_->setText(draft.first);
-    commitDescription_->setPlainText(draft.second);
+    commitSummary_->setText(draft.summary);
+    commitDescription_->setPlainText(draft.description);
+    commitCoAuthors_->setText(draft.coAuthors);
   }
   const auto historyChanged = !sameRepository || repository_->branch != repository.branch ||
       repository_->history.value(0).fullHash != repository.history.value(0).fullHash ||
@@ -1660,13 +1698,16 @@ void MainWindow::cloneRepositoryDialog() {
 
 void MainWindow::removeCurrentRepository() {
   if (!repository_) return;
+  const auto path = repository_->path;
   const auto answer = QMessageBox::question(this, tr("Remove repository"),
       tr("Remove %1 from Relay? Files on disk will not be changed.").arg(repository_->name));
-  if (answer == QMessageBox::Yes) controller_->removeRepository(repository_->path);
+  if (answer == QMessageBox::Yes && repository_ && repository_->path == path)
+    controller_->removeRepository(path);
 }
 
 void MainWindow::showRepositoryAccountDialog() {
   if (!repository_) return;
+  const auto path = repository_->path;
   QDialog dialog(this);
   dialog.setObjectName(QStringLiteral("repositorySettingsDialog"));
   dialog.setWindowTitle(tr("Repository settings"));
@@ -1706,9 +1747,9 @@ void MainWindow::showRepositoryAccountDialog() {
   connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
   layout->addWidget(buttons);
-  if (dialog.exec() != QDialog::Accepted) return;
-  controller_->setRepositoryAccount(repository_->path, accountCombo->currentData().toString());
-  controller_->setRepositorySshProfile(repository_->path, ssh->currentData().toString());
+  if (dialog.exec() != QDialog::Accepted || !repository_ || repository_->path != path) return;
+  controller_->setRepositoryAccount(path, accountCombo->currentData().toString());
+  controller_->setRepositorySshProfile(path, ssh->currentData().toString());
 }
 
 void MainWindow::showAccountsDialog() {
@@ -1760,7 +1801,8 @@ void MainWindow::showSshProfilesDialog() {
   if (selectedIndex < 0 || selectedIndex >= choices.size()) return;
   const auto choice = choices.at(selectedIndex);
   if (choice.remove) {
-    const auto& profile = appState_.sshProfiles.at(choice.profileIndex);
+    if (choice.profileIndex < 0 || choice.profileIndex >= appState_.sshProfiles.size()) return;
+    const auto profile = appState_.sshProfiles.at(choice.profileIndex);
     if (QMessageBox::question(this, tr("Remove SSH identity"),
           tr("Remove %1? Repository bindings using it will return to the default SSH configuration.")
               .arg(profile.label)) == QMessageBox::Yes) {
@@ -1770,7 +1812,8 @@ void MainWindow::showSshProfilesDialog() {
   }
 
   SshProfileDialog dialog(this);
-  if (choice.profileIndex >= 0) dialog.setProfile(appState_.sshProfiles.at(choice.profileIndex));
+  if (choice.profileIndex >= 0 && choice.profileIndex < appState_.sshProfiles.size())
+    dialog.setProfile(appState_.sshProfiles.at(choice.profileIndex));
   connect(&dialog, &SshProfileDialog::testRequested, &dialog,
           [this, &dialog](const SshProfile& profile) {
             dialog.setTesting(true);
@@ -1923,11 +1966,13 @@ void MainWindow::showCompareDialog() {
     connect(compareDialog_, &CompareDialog::fileDiffRequested, controller_, &RelayController::requestComparisonFileDiff);
     connect(compareDialog_, &CompareDialog::mergeRequested, this, [this](const QString& ref) {
       if (!repository_ || !busyOperations_.isEmpty()) return;
+      const auto path = repository_->path;
       const auto target = ref.startsWith(QStringLiteral("refs/heads/")) ? ref.mid(11) : ref;
       QMessageBox box(QMessageBox::Question, tr("Merge"), tr("Merge %1 into %2?").arg(ref.section(u'/', 2), repository_->branch),
                       QMessageBox::Ok | QMessageBox::Cancel, compareDialog_);
       box.setDefaultButton(QMessageBox::Cancel);
-      if (box.exec() == QMessageBox::Ok) controller_->executeRepositoryAction(RepositoryAction::mergeBranch, target);
+      if (box.exec() == QMessageBox::Ok && repository_ && repository_->path == path)
+        controller_->executeRepositoryAction(RepositoryAction::mergeBranch, target);
     });
     connect(controller_, &RelayController::comparisonReady, compareDialog_, [this](const QString& path, const BranchComparison& comparison) {
       if (repository_ && repository_->path == path) compareDialog_->showComparison(comparison);
@@ -1949,6 +1994,7 @@ void MainWindow::showCompareDialog() {
 
 void MainWindow::requestPullRequest() {
   if (!repository_) return;
+  const auto path = repository_->path;
   // Ahead counts are only meaningful once the branch exists on origin; an
   // unpublished branch gets the controller's "push first" message instead.
   if (!originTrackingTip(*repository_).isEmpty() && repository_->ahead > 0) {
@@ -1961,8 +2007,9 @@ void MainWindow::requestPullRequest() {
     auto* open = box.addButton(tr("Open without pushing"), QMessageBox::AcceptRole);
     box.setDefaultButton(push);
     box.exec();
+    if (!repository_ || repository_->path != path) return;
     if (box.clickedButton() == push) {
-      pullRequestAfterPush_ = repository_->path;
+      pullRequestAfterPush_ = path;
       controller_->pushOrigin(currentAccountId());
       return;
     }

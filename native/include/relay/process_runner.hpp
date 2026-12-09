@@ -76,6 +76,7 @@ class AsyncProcess final : public QObject {
   qsizetype maximumOutputBytes_{};
   bool canceled_{};
   bool timedOut_{};
+  bool outputLimitExceeded_{};
   QString program_;
   QTimer timeout_;
 };

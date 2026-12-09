@@ -2,6 +2,7 @@
 #include "relay/forge_service.hpp"
 #include "relay/credential_store.hpp"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFileInfo>
 #include <QUuid>
@@ -17,6 +18,10 @@ struct PendingCredential {
   bool committed{};
   ~PendingCredential() {
     if (committed) return;
+    if (!QCoreApplication::instance() || QCoreApplication::closingDown()) {
+      try { vault->remove(key); } catch (...) {}
+      return;
+    }
     auto cleanup = QtConcurrent::run([store = vault, id = key] {
       try { store->remove(id); } catch (...) { /* No public metadata was committed. */ }
     });

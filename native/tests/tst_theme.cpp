@@ -28,6 +28,7 @@ class ThemeTest final : public QObject {
     QCOMPARE(relay::theme::colors().green.name(), QStringLiteral("#ff88cc"));
     QVERIFY(relay::theme::colors().panel.lightness() < 80);
     QVERIFY(!relay::theme::validate({{QStringLiteral("accent"), QStringLiteral("red; background: url(x)")}}).isEmpty());
+    QVERIFY(!relay::theme::validate({{QStringLiteral("accent"), QStringLiteral("#112233\n")}}).isEmpty());
     QVERIFY(!relay::theme::validate({{QStringLiteral("typo"), QStringLiteral("#ff88cc")}}).isEmpty());
   }
 

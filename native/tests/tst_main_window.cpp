@@ -720,6 +720,50 @@ class MainWindowTest final : public QObject {
     QCOMPARE(answered, QStringList{QStringLiteral("pullDivergedDialog")});
   }
 
+  void divergedPullMergeButtonCompletesAfterLockRelease() {
+    QTemporaryDir temporary;
+    const auto seed = temporary.filePath(QStringLiteral("seed"));
+    const auto remote = temporary.filePath(QStringLiteral("origin.git"));
+    const auto local = temporary.filePath(QStringLiteral("local"));
+    QVERIFY(QDir().mkpath(seed));
+    createRepository(seed);
+    runGit(temporary.path(), {QStringLiteral("clone"), QStringLiteral("--bare"), seed, remote});
+    runGit(temporary.path(), {QStringLiteral("clone"), remote, local});
+    runGit(local, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("Relay Test")});
+    runGit(local, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("relay@example.test")});
+    runGit(seed, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), remote});
+    runGit(seed, {QStringLiteral("commit"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("Theirs")});
+    runGit(seed, {QStringLiteral("push"), QStringLiteral("origin"), QStringLiteral("main")});
+    runGit(local, {QStringLiteral("commit"), QStringLiteral("--allow-empty"), QStringLiteral("-m"), QStringLiteral("Mine")});
+    QTemporaryDir profile;
+    relay::RelayControllerConfig config;
+    config.storeFile = profile.filePath(QStringLiteral("state.json"));
+    config.synchronizeAccountsOnStart = false;
+    relay::RelayController controller(config);
+    relay::MainWindow window(&controller);
+    window.show();
+    controller.start();
+    controller.openRepository(local);
+    auto* pull = window.findChild<QAction*>(QStringLiteral("pullAction"));
+    QTRY_VERIFY_WITH_TIMEOUT(pull->isEnabled(), gitTimeoutMs);
+    QSignalSpy failures(&controller, &relay::RelayController::operationFailed);
+    QStringList answered;
+    QTimer poll;
+    connect(&poll, &QTimer::timeout, &window, [&] {
+      auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+      if (!box) return;
+      answered.append(box->objectName());
+      if (auto* merge = box->findChild<QPushButton*>(QStringLiteral("pullMergeButton"))) merge->click();
+      else box->reject();
+    });
+    poll.start(30);
+    pull->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller.currentRepository() &&
+        controller.currentRepository()->history.value(0).title.startsWith(QStringLiteral("Merge")), gitTimeoutMs);
+    QCOMPARE(answered, QStringList{QStringLiteral("pullDivergedDialog")});
+    QVERIFY(failures.isEmpty());
+  }
+
   void historyGraphPaintsBranchesAndMerges() {
     QTemporaryDir temporary;
     createRepository(temporary.path());
@@ -1447,6 +1491,13 @@ class MainWindowTest final : public QObject {
       QDir().mkpath(output);
       window.grab().save(QDir(output).filePath(QStringLiteral("history.png")));
     }
+    // Typing in Highlight mode keeps the selected commit details intact.
+    search->setText(QStringLiteral("nonmatching-highlight"));
+    QCOMPARE(commitFiles->model()->rowCount(), 1);
+    // Turning Highlight off filters the list and clears obsolete commit details.
+    auto* highlight = window.findChild<QToolButton*>(QStringLiteral("historyHighlight"));
+    QVERIFY(highlight);
+    highlight->setChecked(false);
     search->setText(QStringLiteral("nonmatching-filter"));
     QCOMPARE(commitFiles->model()->rowCount(), 0);
     for (auto* button : window.findChildren<QPushButton*>()) {

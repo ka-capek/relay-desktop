@@ -91,8 +91,14 @@ void MainWindow::buildWorkflowMenus(QMenu* file, QMenu* repositoryMenu) {
   openEditorAction_ = add(tr("Open in editor"), QStringLiteral("openEditorAction"), QStringLiteral("open"),
       [this] { controller_->openRepositoryIn(ExternalTarget::editor); });
   openEditorAction_->setShortcut(QKeySequence(tr("Ctrl+Shift+A")));
+#ifdef Q_OS_MACOS
+  // Avoid Cmd+` which macOS reserves for cycling application windows.
+  add(tr("Open in Terminal"), QStringLiteral("openTerminalAction"), QStringLiteral("open"),
+      [this] { controller_->openRepositoryIn(ExternalTarget::terminal); })->setShortcut(QKeySequence(tr("Ctrl+Shift+T")));
+#else
   add(tr("Open in Terminal"), QStringLiteral("openTerminalAction"), QStringLiteral("open"),
       [this] { controller_->openRepositoryIn(ExternalTarget::terminal); })->setShortcut(QKeySequence(tr("Ctrl+`")));
+#endif
 #if defined(Q_OS_MACOS)
   const auto showText = tr("Show in Finder");
 #elif defined(Q_OS_WIN)
@@ -108,18 +114,25 @@ void MainWindow::buildWorkflowMenus(QMenu* file, QMenu* repositoryMenu) {
       [this] { requestPullRequest(); });
   add(tr("Origin remote URL…"), QStringLiteral("originRemoteAction"), QStringLiteral("idle"), [this] {
     if (!repository_) return;
+    const auto path = repository_->path;
+    const auto existingRemote = repository_->remote;
     bool accepted = false;
     const auto remote = QInputDialog::getText(this, tr("Origin remote"), tr("HTTPS or SSH URL"),
-        QLineEdit::Normal, repository_->remote, &accepted).trimmed();
-    if (accepted && !remote.isEmpty() && (repository_->remote.isEmpty() || confirm(this, tr("Change origin"), tr("Use this URL for future fetches and pushes?"))))
-      controller_->executeRepositoryAction(RepositoryAction::setOrigin, remote);
+        QLineEdit::Normal, existingRemote, &accepted).trimmed();
+    if (!accepted || remote.isEmpty() || !repository_ || repository_->path != path) return;
+    if (existingRemote.isEmpty() || confirm(this, tr("Change origin"), tr("Use this URL for future fetches and pushes?"))) {
+      if (repository_ && repository_->path == path)
+        controller_->executeRepositoryAction(RepositoryAction::setOrigin, remote);
+    }
   });
   add(tr("Rename current branch…"), QStringLiteral("renameBranchAction"), QStringLiteral("idle"), [this] {
     if (!repository_) return;
+    const auto path = repository_->path;
     bool accepted = false;
     const auto name = QInputDialog::getText(this, tr("Rename branch"), tr("New name"),
         QLineEdit::Normal, repository_->branch, &accepted).trimmed();
-    if (accepted && !name.isEmpty()) controller_->executeRepositoryAction(RepositoryAction::renameBranch, name);
+    if (accepted && !name.isEmpty() && repository_ && repository_->path == path)
+      controller_->executeRepositoryAction(RepositoryAction::renameBranch, name);
   });
   add(tr("Delete merged branch…"), QStringLiteral("deleteBranchAction"), QStringLiteral("head"),
       [branchOperation] { branchOperation(RepositoryAction::deleteBranch, tr("Delete branch")); });
@@ -142,10 +155,13 @@ void MainWindow::buildWorkflowMenus(QMenu* file, QMenu* repositoryMenu) {
   });
   add(tr("Saved stashes…"), QStringLiteral("stashesAction"), QStringLiteral("stashes"), [this] { showStashes(); });
   add(tr("Discard selected changes…"), QStringLiteral("discardAction"), QStringLiteral("changes"), [this] {
+    if (!repository_) return;
+    const auto path = repository_->path;
     const auto paths = changedFileModel_->checkedPaths();
     if (paths.isEmpty()) { showNotice(tr("Select changed files first.")); return; }
     if (confirm(this, tr("Discard selected changes"),
-        tr("Discard changes in %1 selected file(s)? A full recovery snapshot, including other current changes, will remain under Repository → Saved stashes.").arg(paths.size())))
+        tr("Discard changes in %1 selected file(s)? A full recovery snapshot, including other current changes, will remain under Repository → Saved stashes.").arg(paths.size())) &&
+        repository_ && repository_->path == path)
       controller_->executeRepositoryAction(RepositoryAction::discardFiles, {}, paths);
   });
   repositoryMenu->addSeparator();

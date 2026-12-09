@@ -55,6 +55,25 @@ class DomainTest final : public QObject {
     QCOMPARE(restored.accounts.front().githubIdText, QStringLiteral("octo"));
     QCOMPARE(restored.repositories.front().path, QStringLiteral("/tmp/repo"));
   }
+
+  void preservesFalseFirstCommitSentinelAndSkipsMalformedEntries() {
+    QJsonObject repo;
+    repo.insert(QStringLiteral("path"), QStringLiteral("/tmp/empty"));
+    repo.insert(QStringLiteral("name"), QStringLiteral("empty"));
+    repo.insert(QStringLiteral("firstCommit"), false);
+    const auto summary = relay::repositorySummaryFromJson(repo);
+    QVERIFY(!summary.firstCommit.has_value());
+    QVERIFY(summary.firstCommitChecked);
+    QCOMPARE(relay::repositorySummaryToJson(summary).value(QStringLiteral("firstCommit")), QJsonValue(false));
+
+    QJsonObject store;
+    store.insert(QStringLiteral("accounts"), QJsonArray{QStringLiteral("not-an-object"), 42});
+    store.insert(QStringLiteral("repositories"), QJsonArray{QJsonValue::Null, repo});
+    const auto parsed = relay::appStateFromJson(store);
+    QVERIFY(parsed.accounts.isEmpty());
+    QCOMPARE(parsed.repositories.size(), 1);
+    QCOMPARE(parsed.repositories.first().path, QStringLiteral("/tmp/empty"));
+  }
 };
 
 QTEST_APPLESS_MAIN(DomainTest)

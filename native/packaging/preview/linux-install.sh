@@ -47,7 +47,11 @@ esac
 if pgrep -u "$(id -u)" -x Relay >/dev/null 2>&1; then fail 'Quit Relay before installing an update.'; fi
 
 backup=''
-if [ "$here" != "$destination" ]; then
+dest_real=''
+if [ -d "$destination" ] && [ ! -L "$destination" ]; then
+  dest_real=$(cd "$destination" && pwd -P)
+fi
+if [ "$here" != "$destination" ] && [ "$here" != "$dest_real" ]; then
   if [ -e "$destination" ] || [ -L "$destination" ]; then
     [ ! -L "$destination" ] && grep -qF "$marker" "$destination/installation.json" 2>/dev/null ||
       fail "$destination exists and is not a Relay Native installation. It was left unchanged."

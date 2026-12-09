@@ -56,6 +56,28 @@ class SshServiceTest final : public QObject {
     QVERIFY(!result.ok);
     QVERIFY(result.message.contains(QStringLiteral("git.example")));
     QVERIFY(!result.message.contains(QStringLiteral("id_ed25519")));
+
+    const auto changed = relay::SshService::describeResult(
+        QStringLiteral("git.example"), 255,
+        QStringLiteral("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"));
+    QVERIFY(!changed.ok);
+    QVERIFY(changed.message.contains(QStringLiteral("has changed")));
+  }
+
+  void rejectsOptionLikeHostsAndUsers() {
+    relay::SshProfile badHost;
+    badHost.host = QStringLiteral("-oProxyCommand=id");
+    QVERIFY(!relay::SshService::normalizeProfile(badHost).has_value());
+
+    relay::SshProfile badUser;
+    badUser.host = QStringLiteral("git.example.com");
+    badUser.user = QStringLiteral("-V");
+    QVERIFY(!relay::SshService::normalizeProfile(badUser).has_value());
+
+    relay::SshProfile whitespaceUser;
+    whitespaceUser.host = QStringLiteral("git.example.com");
+    whitespaceUser.user = QStringLiteral("git user");
+    QVERIFY(!relay::SshService::normalizeProfile(whitespaceUser).has_value());
   }
 };
 

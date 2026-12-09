@@ -41,11 +41,15 @@ QString GitHubAuth::executable() const {
   const auto name = QStringLiteral("gh");
   const auto platform = QStringLiteral("linux-x64");
 #endif
-  const auto bundled = QDir(context_.resourcesRoot).filePath(QStringLiteral("gh/%1").arg(name));
-  if (QFileInfo(bundled).isFile()) return bundled;
-  const auto development = QDir(context_.sourceRoot).filePath(QStringLiteral("runtime/gh/%1/%2").arg(platform, name));
-  return !context_.packaged && QFileInfo(development).isFile() ? development
-      : systemRuntimeExecutable(RuntimeTool::githubCli);
+  if (!context_.resourcesRoot.isEmpty()) {
+    const auto bundled = QDir(context_.resourcesRoot).filePath(QStringLiteral("gh/%1").arg(name));
+    if (QFileInfo(bundled).isFile()) return bundled;
+  }
+  if (!context_.packaged && !context_.sourceRoot.isEmpty()) {
+    const auto development = QDir(context_.sourceRoot).filePath(QStringLiteral("runtime/gh/%1/%2").arg(platform, name));
+    if (QFileInfo(development).isFile()) return development;
+  }
+  return systemRuntimeExecutable(RuntimeTool::githubCli);
 }
 
 QProcessEnvironment GitHubAuth::environment(const bool interactive) const {
@@ -167,16 +171,19 @@ void GitHubAuth::login(const std::function<void(const GitHubLoginProgress&)>& on
                         QStringLiteral("https"), QStringLiteral("--web"), QStringLiteral("--clipboard"),
                         QStringLiteral("--skip-ssh-key")});
   process.setProcessEnvironment(environment(true));
-  process.setInputChannelMode(QProcess::ForwardedInputChannel);
+  // Detach stdin from any controlling terminal so gh --web never blocks
+  // waiting for Enter when Relay is launched from a shell.
+  process.setStandardInputFile(QProcess::nullDevice());
   process.setProcessChannelMode(QProcess::SeparateChannels);
   process.start(QIODevice::ReadOnly);
   if (!process.waitForStarted()) {
     throw std::runtime_error(QStringLiteral("GitHub sign-in could not start: %1")
                                  .arg(process.errorString()).toStdString());
   }
-  process.closeWriteChannel();
 
+  QByteArray rawOutput;
   QString combined;
+  QString matchedCode;
   QElapsedTimer elapsed;
   elapsed.start();
   while (process.state() != QProcess::NotRunning) {
@@ -186,11 +193,19 @@ void GitHubAuth::login(const std::function<void(const GitHubLoginProgress&)>& on
       throw std::runtime_error(canceled && canceled->load() ? "GitHub sign-in canceled." : "GitHub sign-in timed out. Try again.");
     }
     process.waitForReadyRead(100);
-    const auto latest = cleanOutput(QString::fromUtf8(process.readAllStandardOutput()) +
-                                    QString::fromUtf8(process.readAllStandardError()));
-    if (!latest.isEmpty()) {
-      combined = (combined + u'\n' + latest).right(4000);  // last(n) requires n <= size()
-      if (onProgress) onProgress(loginProgressFromOutput(combined, latest));
+    const auto chunk = process.readAllStandardOutput() + process.readAllStandardError();
+    if (!chunk.isEmpty()) {
+      rawOutput.append(chunk);
+      if (rawOutput.size() > 8000) rawOutput = rawOutput.right(8000);
+      combined = cleanOutput(QString::fromUtf8(rawOutput)).right(4000);
+      const auto latest = cleanOutput(QString::fromUtf8(chunk));
+      auto progress = loginProgressFromOutput(combined, latest);
+      if (!progress.code.isEmpty() && matchedCode.isEmpty()) matchedCode = progress.code;
+      else if (progress.code.isEmpty() && !matchedCode.isEmpty()) {
+        progress.code = matchedCode;
+        progress.verificationUrl = QString::fromLatin1(kDeviceUrl);
+      }
+      if (onProgress) onProgress(progress);
     }
   }
   process.waitForFinished();

@@ -101,10 +101,13 @@ ForgeService::Response ForgeService::networkGet(ForgeKind kind, const QUrl& url,
   QObject::connect(&deadline, &QTimer::timeout, reply, &QNetworkReply::abort);
   QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
   deadline.start(30000);
-  loop.exec();
+  if (!reply->isFinished()) loop.exec();
   if (oversized || reply->bytesAvailable() > 10 * 1024 * 1024) throw std::runtime_error("Git server response exceeded the size limit.");
   const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-  if (status == 0) throw std::runtime_error("Could not reach the Git server securely. Check its address, certificate and connection.");
+  const auto networkError = reply->error();
+  if (status == 0 || (networkError != QNetworkReply::NoError && status >= 200 && status < 300)) {
+    throw std::runtime_error("Could not reach the Git server securely. Check its address, certificate and connection.");
+  }
   // Never surface remote error bodies: they can reflect credentials.
   if (status < 200 || status >= 300) return {status, {}, {}, {}};
   QJsonParseError error;

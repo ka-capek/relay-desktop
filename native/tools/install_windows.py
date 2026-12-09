@@ -51,12 +51,23 @@ def create_start_menu_shortcut(destination: Path) -> None:
     run("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script, env=environment, timeout=20)
 
 
+def _has_reparse_point(path: Path) -> bool:
+    """Return True if path (or on Windows, any existing ancestor) is a symlink or NTFS junction."""
+    candidates = (path, *path.parents) if sys.platform == "win32" else (path,)
+    for candidate in candidates:
+        if candidate.is_symlink():
+            return True
+        if hasattr(candidate, "is_junction") and candidate.is_junction():
+            return True
+    return False
+
+
 def install_staged(stage: Path, destination: Path) -> Path | None:
     """Rename on one volume; retain a prior app and roll back a failed publish."""
     if not (stage / "Relay.exe").is_file():
         raise RuntimeError("The staged application is incomplete.")
-    if destination.is_symlink():
-        raise RuntimeError("The install destination must not be a symbolic link.")
+    if _has_reparse_point(destination):
+        raise RuntimeError("The install destination must not be a symbolic link or junction.")
     if (destination / "relay-native-install.ini").exists():
         raise RuntimeError("Update this installation with the Relay Native Setup executable, not the source installer.")
     if destination.exists() and not (destination / "Relay.exe").is_file():
@@ -105,8 +116,8 @@ def main() -> None:
     if not (source / "native/src/main.cpp").is_file():
         parser.error("--source must be a Relay checkout.")
     destination = (args.install_directory or Path(os.environ["LOCALAPPDATA"]) / "Programs/Relay Native").absolute()
-    if destination.is_symlink() or destination.resolve().is_relative_to(source) or source.is_relative_to(destination.resolve()):
-        parser.error("Use an application directory separate from the source checkout, without a symbolic link.")
+    if _has_reparse_point(destination) or destination.resolve().is_relative_to(source) or source.is_relative_to(destination.resolve()):
+        parser.error("Use an application directory separate from the source checkout, without a symbolic link or junction.")
     compiler = Path(os.environ["ProgramFiles"]) / "LLVM/bin/clang++.exe"
     if not compiler.is_file() or not shutil.which("link.exe") or not os.environ.get("VCToolsRedistDir"):
         parser.error("Install LLVM 20 and run install-windows.ps1 to prepare the Visual Studio x64 environment.")

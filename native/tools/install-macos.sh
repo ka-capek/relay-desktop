@@ -92,7 +92,7 @@ brew=/opt/homebrew/bin/brew
 if [ ! -x "$brew" ]; then
   [ "$skip_deps" -eq 0 ] || fail 'Homebrew is missing at /opt/homebrew.'
   info 'Installing Homebrew; its installer may ask for your macOS password.'
-  /usr/bin/curl --fail --show-error --location --retry 3 --connect-timeout 15 --max-time 120 \
+  /usr/bin/curl --proto '=https' --tlsv1.2 --fail --show-error --location --retry 3 --connect-timeout 15 --max-time 120 \
     https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o "$work/homebrew.sh"
   /bin/bash "$work/homebrew.sh"
 fi
@@ -104,7 +104,10 @@ fi
 compiler="$("$brew" --prefix llvm@20)/bin/clang++"
 python="$("$brew" --prefix python@3.12)/bin/python3.12"
 [ -x "$compiler" ] && [ -x "$python" ] || fail 'Install Homebrew llvm@20 and python@3.12 first.'
-[ -x /opt/homebrew/bin/git ] && [ -x /opt/homebrew/bin/gh ] || fail 'Install Homebrew git and gh first.'
+[ -x /opt/homebrew/bin/git ] || fail 'Install Homebrew git first.'
+if [ -z "$runtimes" ]; then
+  [ -x /opt/homebrew/bin/gh ] || fail 'Install Homebrew gh first (or pass --runtimes).'
+fi
 
 info 'Preparing isolated build tools.'
 tools="$cache/tools"

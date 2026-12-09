@@ -9,11 +9,13 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QtConcurrentRun>
 
 #include <functional>
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 namespace relay {
 
@@ -185,7 +187,7 @@ class RelayController final : public QObject {
                 std::function<bool()> isCurrent = {}) {
     const bool repositoryMutation = QStringList{QStringLiteral("commit"), QStringLiteral("fetch"),
         QStringLiteral("push"), QStringLiteral("pull"), QStringLiteral("switch-branch"),
-        QStringLiteral("create-branch"), QStringLiteral("delete-remote-branch"), QStringLiteral("origin-tag"), QStringLiteral("repository-action"), QStringLiteral("publish-repository"), QStringLiteral("clone")}.contains(operation);
+        QStringLiteral("create-branch"), QStringLiteral("delete-remote-branch"), QStringLiteral("origin-tag"), QStringLiteral("repository-action"), QStringLiteral("publish-repository"), QStringLiteral("create-repository"), QStringLiteral("clone")}.contains(operation);
     const bool accountMutation = QStringList{QStringLiteral("connect-account"),
         QStringLiteral("active-account"), QStringLiteral("remove-account"),
         QStringLiteral("connect-forge-account")}.contains(operation);
@@ -202,6 +204,11 @@ class RelayController final : public QObject {
             [this, watcher, operation = std::move(operation),
              completion = std::forward<Completion>(completion),
              isCurrent = std::move(isCurrent), repositoryMutation, accountMutation]() mutable {
+              // Release mutation locks before running completion so follow-up
+              // actions triggered from completion signals (such as Merge from
+              // pullDiverged) are not rejected by the finishing operation.
+              if (repositoryMutation) { repositoryMutationActive_ = false; repositoryMutationOperation_.clear(); }
+              if (accountMutation) accountMutationActive_ = false;
               try {
                 // Check before retrieving the result: stale failures must not
                 // replace the state of a newer request either.
@@ -221,11 +228,9 @@ class RelayController final : public QObject {
                 emit operationFailed(operation, QStringLiteral("The operation failed."));
               }
               watcher->deleteLater();
-              if (repositoryMutation) { repositoryMutationActive_ = false; repositoryMutationOperation_.clear(); }
-              if (accountMutation) accountMutationActive_ = false;
               emit busyChanged(operation, false);
             });
-    watcher->setFuture(QtConcurrent::run(std::forward<Work>(work)));
+    watcher->setFuture(QtConcurrent::run(&workerPool_, std::forward<Work>(work)));
   }
 
   void persistState();
@@ -240,7 +245,14 @@ class RelayController final : public QObject {
   [[nodiscard]] QString normalizePath(const QString& path) const;
   void gate(const QString& operation, const QString& key) const;
 
+  struct AliveState {
+    std::mutex mutex;
+    RelayController* controller{};
+  };
+
   RelayControllerConfig config_;
+  QThreadPool workerPool_;
+  std::shared_ptr<AliveState> alive_{std::make_shared<AliveState>()};
   std::unique_ptr<RelayStore> store_;
   std::shared_ptr<GitService> git_;
   std::shared_ptr<GitHubAuth> auth_;
@@ -270,6 +282,11 @@ class RelayController final : public QObject {
   quint64 comparisonDiffGeneration_{};
   quint64 commitDiffGeneration_{};
   quint64 conflictFileGeneration_{};
+  quint64 sshTestGeneration_{};
+  quint64 rebasePlanGeneration_{};
+  quint64 unpublishedGeneration_{};
+  quint64 originTagsGeneration_{};
+  quint64 pullRequestGeneration_{};
 };
 
 }  // namespace relay

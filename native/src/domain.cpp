@@ -120,6 +120,9 @@ RepositorySummary repositorySummaryFromJson(const QJsonObject& object) {
   repository.addedAt = parseOptional(QStringLiteral("addedAt"));
   repository.latestCommit = parseOptional(QStringLiteral("latestCommit"));
   repository.firstCommit = parseOptional(QStringLiteral("firstCommit"));
+  const auto firstCommitValue = object.value(QStringLiteral("firstCommit"));
+  repository.firstCommitChecked = repository.firstCommit.has_value() ||
+      (firstCommitValue.isBool() && !firstCommitValue.toBool());
   return repository;
 }
 
@@ -133,7 +136,9 @@ QJsonObject repositorySummaryToJson(const RepositorySummary& repository) {
       {QStringLiteral("lastOpened"), dateTimeToJson(repository.lastOpened)},
       {QStringLiteral("addedAt"), dateTimeToJson(repository.addedAt)},
       {QStringLiteral("latestCommit"), dateTimeToJson(repository.latestCommit)},
-      {QStringLiteral("firstCommit"), dateTimeToJson(repository.firstCommit)},
+      {QStringLiteral("firstCommit"),
+       repository.firstCommit ? dateTimeToJson(repository.firstCommit)
+                              : (repository.firstCommitChecked ? QJsonValue(false) : QJsonValue::Null)},
   };
 }
 
@@ -170,11 +175,13 @@ AppState appStateFromJson(const QJsonObject& object) {
     const auto account = forgeAccountFromJson(value.toObject());
     if (!account.id.isEmpty()) state.forgeAccounts.append(account);
   }
-  for (const auto& value : object.value(QStringLiteral("accounts")).toArray())
-    state.accounts.append(accountFromJson(value.toObject()));
+  for (const auto& value : object.value(QStringLiteral("accounts")).toArray()) {
+    if (value.isObject()) state.accounts.append(accountFromJson(value.toObject()));
+  }
   state.activeAccountId = object.value(QStringLiteral("activeAccountId")).toString();
-  for (const auto& value : object.value(QStringLiteral("repositories")).toArray())
-    state.repositories.append(repositorySummaryFromJson(value.toObject()));
+  for (const auto& value : object.value(QStringLiteral("repositories")).toArray()) {
+    if (value.isObject()) state.repositories.append(repositorySummaryFromJson(value.toObject()));
+  }
   const auto parseBindings = [](const QJsonObject& bindings) {
     QHash<QString, QString> result;
     for (auto iterator = bindings.begin(); iterator != bindings.end(); ++iterator)

@@ -141,6 +141,10 @@ void DiffModel::setDiff(QString diff) {
   beginResetModel();
   diff_ = std::move(diff);
   rows_.clear();
+  hunkRows_.clear();
+  widestRow_ = -1;
+  maximumOldLine_ = -1;
+  maximumNewLine_ = -1;
   parse();
   endResetModel();
 }
@@ -179,6 +183,14 @@ bool DiffModel::isHunk(int row) const noexcept {
   const Row* value = rowAt(row);
   return value != nullptr && value->kind == DiffLineKind::hunk;
 }
+
+const QList<int>& DiffModel::hunkRows() const noexcept { return hunkRows_; }
+
+QStringView DiffModel::widestText() const noexcept { return textAt(widestRow_); }
+
+qint64 DiffModel::maximumOldLine() const noexcept { return maximumOldLine_; }
+
+qint64 DiffModel::maximumNewLine() const noexcept { return maximumNewLine_; }
 
 const DiffModel::Row* DiffModel::rowAt(int row) const noexcept {
   if (row < 0 || static_cast<qsizetype>(row) >= rows_.size()) {
@@ -219,6 +231,15 @@ void DiffModel::parse() {
   qint64 newLine = 0;
   qsizetype offset = 0;
   bool inHunk = false;
+  const auto appendRow = [this](Row row) {
+    const int rowIndex = static_cast<int>(rows_.size());
+    if (row.kind == DiffLineKind::hunk) hunkRows_.append(rowIndex);
+    if (widestRow_ < 0 || row.textLength > rows_.at(widestRow_).textLength)
+      widestRow_ = rowIndex;
+    if (row.oldLine > maximumOldLine_) maximumOldLine_ = row.oldLine;
+    if (row.newLine > maximumNewLine_) maximumNewLine_ = row.newLine;
+    rows_.append(std::move(row));
+  };
 
   while (offset < source.size()) {
     const qsizetype newline = source.indexOf(QChar{u'\n'}, offset);
@@ -237,24 +258,27 @@ void DiffModel::parse() {
         oldLine = parsedOld;
         newLine = parsedNew;
       }
-      rows_.append(Row{offset, line.size(), -1, -1, DiffLineKind::hunk});
-    } else if (inHunk || !isHeader(line)) {
-      if (line.startsWith(QChar{u'+'}) && (inHunk || !line.startsWith(QStringView{u"+++"}))) {
-        rows_.append(Row{offset, line.size(), -1, newLine, DiffLineKind::addition});
+      appendRow(Row{offset, line.size(), -1, -1, DiffLineKind::hunk});
+    } else if (inHunk) {
+      if (line.startsWith(QChar{u'+'})) {
+        appendRow(Row{offset, line.size(), -1, newLine, DiffLineKind::addition});
         ++newLine;
-      } else if (line.startsWith(QChar{u'-'}) && (inHunk || !line.startsWith(QStringView{u"---"}))) {
-        rows_.append(Row{offset, line.size(), oldLine, -1, DiffLineKind::removal});
+      } else if (line.startsWith(QChar{u'-'})) {
+        appendRow(Row{offset, line.size(), oldLine, -1, DiffLineKind::removal});
         ++oldLine;
       } else if (line.startsWith(QChar{u'\\'})) {
-        rows_.append(Row{offset, line.size(), -1, -1, DiffLineKind::plain});
+        appendRow(Row{offset, line.size(), -1, -1, DiffLineKind::plain});
       } else {
         const bool hasContextPrefix = line.startsWith(QChar{u' '});
         const qsizetype textOffset = offset + (hasContextPrefix ? 1 : 0);
         const qsizetype textLength = line.size() - (hasContextPrefix ? 1 : 0);
-        rows_.append(Row{textOffset, textLength, oldLine, newLine, DiffLineKind::plain});
+        appendRow(Row{textOffset, textLength, oldLine, newLine, DiffLineKind::plain});
         ++oldLine;
         ++newLine;
       }
+    } else if (!isHeader(line)) {
+      // Metadata or notice lines outside any @@ hunk (e.g. binary file notice).
+      appendRow(Row{offset, line.size(), -1, -1, DiffLineKind::plain});
     }
 
     if (newline < 0) {

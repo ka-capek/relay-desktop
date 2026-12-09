@@ -49,7 +49,7 @@ QStringList scanForRepositories(const QString& rootPath, const qsizetype maximum
     }
 
     const auto entries = directory.entryInfoList(
-        QDir::Dirs | QDir::Files | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
+        QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
     for (const auto& entry : entries) {
       if (!entry.isDir() || entry.isSymLink()) continue;
       const auto name = entry.fileName();

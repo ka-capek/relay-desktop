@@ -1026,6 +1026,16 @@ class GitServiceTest final : public QObject {
     // Local tags are untouched.
     QVERIFY(!runGit(local, {QStringLiteral("tag"), QStringLiteral("--list"), QStringLiteral("v1.0")}).isEmpty());
   }
+
+  void isSshRemoteRejectsUrlsWithSchemesAndOptionPrefixes() {
+    QVERIFY(relay::GitService::isSshRemote(QStringLiteral("git@github.com:owner/repo.git")));
+    QVERIFY(relay::GitService::isSshRemote(QStringLiteral("ssh://git@github.com/owner/repo.git")));
+    QVERIFY(!relay::GitService::isSshRemote(QStringLiteral("https://ghp_token@github.com:443/owner/repo.git")));
+    QVERIFY(!relay::GitService::isSshRemote(QStringLiteral("http://user@example.com:8080/repo.git")));
+    QVERIFY(!relay::GitService::isSshRemote(QStringLiteral("file://user@host:1/path")));
+    QVERIFY(!relay::GitService::isSshRemote(QStringLiteral("ext::sh -c id@host:repo")));
+    QVERIFY(!relay::GitService::isSshRemote(QStringLiteral("-oProxyCommand=id@host:repo")));
+  }
 };
 
 QTEST_APPLESS_MAIN(GitServiceTest)

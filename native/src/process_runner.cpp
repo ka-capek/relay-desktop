@@ -14,13 +14,6 @@ QString bestError(const ProcessResult& result, const QString& fallback) {
   return detail.isEmpty() ? fallback : detail;
 }
 
-void appendBounded(QByteArray& destination, const QByteArray& value, const qsizetype maximum) {
-  if (maximum <= 0) return;
-  const auto remaining = std::max<qsizetype>(0, maximum - destination.size());
-  destination.append(value.first(std::min(remaining, value.size())));
-}
-
-
 }  // namespace
 
 ProcessError::ProcessError(QString message, ProcessResult result)
@@ -75,7 +68,10 @@ ProcessResult ProcessRunner::run(const ProcessRequest& request) {
     result.standardError.append(error);
   };
   while (process.state() != QProcess::NotRunning) {
-    process.waitForReadyRead(50);
+    if (!process.waitForReadyRead(50) && process.error() != QProcess::Timedout &&
+        process.state() != QProcess::NotRunning) {
+      process.waitForFinished(50);
+    }
     drain();
     if (request.timeoutMilliseconds >= 0 && elapsed.elapsed() >= request.timeoutMilliseconds &&
         process.state() != QProcess::NotRunning) {
@@ -102,12 +98,26 @@ AsyncProcess::AsyncProcess(QObject* parent) : QObject(parent) {
   });
   connect(&process_, &QProcess::readyReadStandardOutput, this, [this] {
     const auto value = process_.readAllStandardOutput();
-    appendBounded(standardOutput_, value, maximumOutputBytes_);
+    const auto remaining = std::max<qsizetype>(0, maximumOutputBytes_ - standardOutput_.size() - standardError_.size());
+    if (value.size() > remaining) {
+      outputLimitExceeded_ = true;
+      timeout_.stop();
+      process_.kill();
+      return;
+    }
+    standardOutput_.append(value);
     emit outputAvailable(QString::fromUtf8(value));
   });
   connect(&process_, &QProcess::readyReadStandardError, this, [this] {
     const auto value = process_.readAllStandardError();
-    appendBounded(standardError_, value, maximumOutputBytes_);
+    const auto remaining = std::max<qsizetype>(0, maximumOutputBytes_ - standardOutput_.size() - standardError_.size());
+    if (value.size() > remaining) {
+      outputLimitExceeded_ = true;
+      timeout_.stop();
+      process_.kill();
+      return;
+    }
+    standardError_.append(value);
     emit outputAvailable(QString::fromUtf8(value));
   });
   connect(&process_, &QProcess::errorOccurred, this, [this](const QProcess::ProcessError error) {
@@ -115,11 +125,19 @@ AsyncProcess::AsyncProcess(QObject* parent) : QObject(parent) {
   });
   connect(&process_, &QProcess::finished, this, [this](const int code, const QProcess::ExitStatus status) {
     timeout_.stop();
-    appendBounded(standardOutput_, process_.readAllStandardOutput(), maximumOutputBytes_);
-    appendBounded(standardError_, process_.readAllStandardError(), maximumOutputBytes_);
+    const auto trailingOut = process_.readAllStandardOutput();
+    const auto trailingErr = process_.readAllStandardError();
+    if (canceled_) return;
+    if (outputLimitExceeded_ ||
+        trailingOut.size() + trailingErr.size() >
+            std::max<qsizetype>(0, maximumOutputBytes_ - standardOutput_.size() - standardError_.size())) {
+      emit failed(ProcessError::outputLimitMessage());
+      return;
+    }
+    standardOutput_.append(trailingOut);
+    standardError_.append(trailingErr);
     const ProcessResult result{code, status, standardOutput_, standardError_};
     if (timedOut_) emit failed(QStringLiteral("%1 timed out.").arg(program_));
-    else if (canceled_) return;
     else if (status != QProcess::NormalExit || code != 0) emit failed(bestError(result, QStringLiteral("Process failed.")));
     else emit completed(result);
   });
@@ -138,6 +156,7 @@ void AsyncProcess::start(const ProcessRequest& request) {
   standardError_.clear();
   canceled_ = false;
   timedOut_ = false;
+  outputLimitExceeded_ = false;
   program_ = request.program;
   maximumOutputBytes_ = request.maximumOutputBytes;
   process_.setProgram(request.program);
@@ -154,8 +173,8 @@ void AsyncProcess::cancel() {
   if (!isRunning()) return;
   canceled_ = true;
   timeout_.stop();
-  emit failed(QStringLiteral("Operation canceled."));
   process_.kill();
+  emit failed(QStringLiteral("Operation canceled."));
 }
 
 bool AsyncProcess::isRunning() const { return process_.state() != QProcess::NotRunning; }

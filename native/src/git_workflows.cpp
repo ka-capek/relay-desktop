@@ -185,7 +185,7 @@ void GitService::rewriteUnpublishedCommits(const QString& root, const QList<Comm
     if (!output.open(QIODevice::WriteOnly | QIODevice::Truncate) || output.write(message.toUtf8()) < 0)
       throw ProcessError(QStringLiteral("Relay could not prepare the rewrite."));
     output.close();
-    todo.append(QStringLiteral("exec git commit --amend --only --allow-empty --cleanup=strip -F ") +
+    todo.append(QStringLiteral("exec git commit --amend --only --allow-empty --cleanup=whitespace -F ") +
                 posixQuoted(QDir::fromNativeSeparators(file)));
   };
   qsizetype groupStart = 0;
@@ -282,7 +282,19 @@ void GitService::performAction(const QString& root, const RepositoryAction actio
       state.path = root;
       readOperationState(state);
       if (!state.remoteBranches.contains(target)) throw ProcessError(QStringLiteral("Choose an existing remote branch."));
-      const auto name = target.mid(target.indexOf(u'/') + 1);
+      const auto remotes = runGitOrEmpty(root, {QStringLiteral("remote")}).split(u'\n', Qt::SkipEmptyParts);
+      QString matchedRemote;
+      for (const auto& remoteName : remotes) {
+        if (target.startsWith(remoteName + u'/') && remoteName.size() > matchedRemote.size()) {
+          matchedRemote = remoteName;
+        }
+      }
+      const auto name = matchedRemote.isEmpty()
+          ? target.mid(target.indexOf(u'/') + 1)
+          : target.mid(matchedRemote.size() + 1);
+      if (name.isEmpty() || name.startsWith(u'-'))
+        throw ProcessError(QStringLiteral("Choose a valid remote branch name."));
+      execute({QStringLiteral("check-ref-format"), QStringLiteral("refs/heads/") + name});
       // A local branch of the same name is what the user is switching to, as
       // with Git's own guess. Its upstream is left as the user configured it.
       if (!runGitOrEmpty(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
@@ -347,9 +359,15 @@ void GitService::performAction(const QString& root, const RepositoryAction actio
       for (const auto& path : paths) {
         if (action != RepositoryAction::markResolved) {
           const auto stage = action == RepositoryAction::resolveOurs ? QStringLiteral("2") : QStringLiteral("3");
-          const auto entry = execute({QStringLiteral("ls-files"), QStringLiteral("--stage"), QStringLiteral("--"), path});
-          const QRegularExpression present(QStringLiteral(" %1\\t").arg(stage));
-          if (!entry.contains(present)) {
+          const auto entries = execute({QStringLiteral("ls-files"), QStringLiteral("--stage"), QStringLiteral("-z"),
+              QStringLiteral("--"), path}).split(QChar{0}, Qt::SkipEmptyParts);
+          bool present = false;
+          for (const auto& entry : entries) {
+            if (entry.section(u'\t', 1) != path) continue;
+            const auto fields = entry.section(u'\t', 0, 0).split(u' ');
+            if (fields.size() == 3 && fields.at(2) == stage) { present = true; break; }
+          }
+          if (!present) {
             execute({QStringLiteral("rm"), QStringLiteral("--force"), QStringLiteral("--"), path});
             continue;
           }
@@ -480,6 +498,7 @@ QByteArray GitService::readConflictedText(const QString& root, const QString& pa
       QStringLiteral("--"), path}).split(QChar{0}, Qt::SkipEmptyParts);
   QSet<QString> regular;
   for (const auto& entry : entries) {
+    if (entry.section(u'\t', 1) != path) continue;
     const auto fields = entry.section(u'\t', 0, 0).split(u' ');
     if (fields.size() == 3 && (fields.at(0) == QStringLiteral("100644") || fields.at(0) == QStringLiteral("100755")))
       regular.insert(fields.at(2));
@@ -501,8 +520,10 @@ ConflictFile GitService::readConflictFile(const QString& root, const QString& pa
   const auto bytes = readConflictedText(root, path);
   if (bytes.contains('\0'))
     throw ProcessError(QStringLiteral("This file is binary. Choose a whole version instead."));
-  // Keep a byte order mark as U+FEFF so that saving writes it back.
-  QStringDecoder decoder(QStringConverter::Utf8, QStringConverter::Flag::ConvertInitialBom);
+  // Keep a byte order mark as U+FEFF so that saving writes it back, and use
+  // Stateless mode so truncated multi-byte sequences at EOF set hasError().
+  QStringDecoder decoder(QStringConverter::Utf8,
+                         QStringConverter::Flag::ConvertInitialBom | QStringConverter::Flag::Stateless);
   const QString text = decoder.decode(bytes);
   if (decoder.hasError())
     throw ProcessError(QStringLiteral("This file is not UTF-8 text. Edit it in your editor or choose a whole version."));
