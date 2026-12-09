@@ -50,8 +50,9 @@ if (!(Test-Path "$destination/Relay.exe") -or !(Test-Path $desktopLink)) { throw
 if ((Get-Content "$destination/relay-native-install.ini" -Raw) -notmatch "Version=$([regex]::Escape($Version))") { throw 'Upgrade version was not recorded' }
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($desktopLink)
 if ($link.TargetPath -ne (Join-Path $destination 'Relay.exe')) { throw 'Shortcut targets wrong installation' }
-& "$destination/Relay.exe" --smoke-test
-if ($LASTEXITCODE -ne 0) { throw 'Installed app smoke failed' }
+# Relay.exe is a GUI program: & neither waits for it nor sets $LASTEXITCODE.
+$smoke = Start-Process -FilePath "$destination/Relay.exe" -ArgumentList '--smoke-test' -Wait -PassThru
+if ($smoke.ExitCode -ne 0) { throw "Installed app smoke failed: $($smoke.ExitCode)" }
 # Existing Electron/unrelated folders are refused without touching their content.
 $unrelated = Join-Path $testRoot 'unrelated'
 New-Item -ItemType Directory -Force "$unrelated/resources" | Out-Null
