@@ -281,7 +281,8 @@ class GitServiceTest final : public QObject {
     } catch (const relay::ProcessError& error) {
       QVERIFY2(!error.qMessage().contains(QStringLiteral("Cloning into")), qPrintable(error.qMessage()));
       QVERIFY2(!error.qMessage().startsWith(QStringLiteral("fatal")), qPrintable(error.qMessage()));
-      QVERIFY2(error.qMessage().contains(QStringLiteral("does not exist")), qPrintable(error.qMessage()));
+      // Git words this differently per platform; it always names the source.
+      QVERIFY2(error.qMessage().contains(QStringLiteral("missing")), qPrintable(error.qMessage()));
     }
   }
 
