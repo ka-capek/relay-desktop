@@ -1339,7 +1339,9 @@ are never cancelled. Its caches, all on GitHub's Actions cache:
   object a fresh compile would produce.
 
 `test-preview-windows.ps1` compiles the 0.5.1 fixture and the real Inno
-Setup installer side by side (about 90 s each, mostly LZMA2 compression) and
+Setup installer side by side. The real one takes 90–160 s, mostly LZMA2
+compression; the fixture passes `/DCompression=none` (the only use of that
+`windows.iss` define), since it only has to install an older version. It
 waits for the installed app's `--smoke-test` with `Start-Process -Wait`:
 `&` neither waits for a GUI program nor sets `$LASTEXITCODE`, so before
 2026-12-09 that check read Inno Setup's exit code instead.

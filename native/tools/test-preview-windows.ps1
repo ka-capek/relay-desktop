@@ -6,12 +6,15 @@ Set-StrictMode -Version Latest
 $source = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $script = Join-Path $source 'native/packaging/preview/windows.iss'
 New-Item -ItemType Directory -Force $Output | Out-Null
-# Each compilation takes about 90 seconds on a CI runner, mostly LZMA2
-# compression of the payload, so the fixture and the real installer are
-# compiled side by side. Each writes only its own setup file and log.
-function Start-Installer([string]$number) {
+# Compiling the real installer takes 90-160 seconds on a CI runner, mostly
+# LZMA2 compression of the payload. The older-version fixture only has to
+# install that payload, so it is stored uncompressed, and both compile side by
+# side. Each writes only its own setup file and log.
+function Start-Installer([string]$number, [string]$compression = '') {
     $log = Join-Path $Output "iscc-$number.log"
-    $arguments = @("`"/DPayloadDir=$Payload`"", "`"/DRelayVersion=$number`"", "`"/DOutputDir=$Output`"", "`"$script`"")
+    $arguments = @("`"/DPayloadDir=$Payload`"", "`"/DRelayVersion=$number`"", "`"/DOutputDir=$Output`"")
+    if ($compression) { $arguments += "`"/DCompression=$compression`"" }
+    $arguments += "`"$script`""
     $process = Start-Process -FilePath $Compiler -ArgumentList $arguments -NoNewWindow -PassThru `
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $process.Handle  # keeps ExitCode available after the process exits
@@ -28,7 +31,7 @@ function Install([string]$installer, [string[]]$extra, [bool]$success = $true) {
     $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
     if (($process.ExitCode -eq 0) -ne $success) { throw "Unexpected installer exit: $($process.ExitCode)" }
 }
-$oldBuild = Start-Installer '0.5.1'
+$oldBuild = Start-Installer '0.5.1' 'none'
 $newBuild = Start-Installer $Version
 $old = Wait-Installer $oldBuild
 $new = Wait-Installer $newBuild

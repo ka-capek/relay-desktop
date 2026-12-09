@@ -8,6 +8,10 @@
 #ifndef OutputDir
   #error OutputDir is required
 #endif
+; Only the installer test's older-version fixture overrides this.
+#ifndef Compression
+  #define Compression "lzma2"
+#endif
 [Setup]
 AppId=dev.relay.native.preview
 AppName=Relay Native
@@ -25,7 +29,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename=Relay-Native-Setup-{#RelayVersion}-x64
 SetupIconFile=..\..\..\build\icon.ico
 UninstallDisplayIcon={app}\Relay.exe
-Compression=lzma2
+Compression={#Compression}
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
