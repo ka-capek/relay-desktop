@@ -10,9 +10,10 @@ accounts, repositories and settings carry over with no new sign-in.
 
 ## Download
 
-[**Relay 0.6.3**](https://github.com/ka-capek/relay-desktop/releases/tag/v0.6.3)
-stops clone, fetch and push from failing after 120 seconds on large
-repositories; 0.6.1 added line-by-line conflict resolution and Linux x86_64
+[**Relay 0.6.4**](https://github.com/ka-capek/relay-desktop/releases/tag/v0.6.4)
+fixes security, concurrency, Git workflow, UI and installer problems found in
+a full review; 0.6.3 stopped clone, fetch and push from failing after 120
+seconds on large repositories; 0.6.1 added line-by-line conflict resolution and Linux x86_64
 support, and 0.6.0 was the first full release. The Windows setup includes Git for Windows and the GitHub CLI;
 the macOS DMG includes the GitHub CLI and uses the Git from the Xcode Command
 Line Tools or Homebrew; the Linux archive includes the GitHub CLI and uses
