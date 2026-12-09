@@ -1346,6 +1346,15 @@ waits for the installed app's `--smoke-test` with `Start-Process -Wait`:
 `&` neither waits for a GUI program nor sets `$LASTEXITCODE`, so before
 2026-12-09 that check read Inno Setup's exit code instead.
 
+Measured on 2026-12-09, PR run 48308389451 (before) against 48332397866
+(warm caches, after), in seconds: Windows Qt 40 → 9, Windows build 94 → 20,
+Windows source installer 120 → 42, Windows preview installer 222 → 149
+(fixture compile 88 → 10); macOS build 86 → 15 and installer 107 → 50; Linux
+build 83 → 9 and installer 64 → 17. Jobs: Windows 804 → 582, macOS
+332 → 226, Linux 274 → 128. Windows `ctest` is unchanged and varies with
+the runner from 176 to 358 s; it is now most of the Windows job. A tag on a
+commit whose `main` run passed skips the matrix (about 11 minutes before).
+
 Git fixtures should cover, as relevant: clean, modified, untracked, binary,
 no commits, with and without `origin` and upstream, local and remote-only
 branches, conflicts, a linked worktree, several repositories in one tree, and
