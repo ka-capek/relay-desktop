@@ -22,7 +22,12 @@ struct ProcessRequest {
   QString workingDirectory;
   QByteArray standardInput;
   QProcessEnvironment environment{QProcessEnvironment::systemEnvironment()};
+  // Total limit; zero or less means none.
   int timeoutMilliseconds{120000};
+  // Stops the process after this long without any output; zero or less means
+  // none. Use it for transfers that report progress, which can take far longer
+  // than any fixed total but never go quiet while they are working.
+  int idleTimeoutMilliseconds{0};
   qsizetype maximumOutputBytes{20 * 1024 * 1024};
 };
 
@@ -77,8 +82,11 @@ class AsyncProcess final : public QObject {
   bool canceled_{};
   bool timedOut_{};
   bool outputLimitExceeded_{};
+  bool idle_{};
+  int idleTimeoutMilliseconds_{};
   QString program_;
   QTimer timeout_;
+  QTimer idleTimeout_;
 };
 
 }  // namespace relay

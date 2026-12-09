@@ -20,6 +20,9 @@ namespace relay {
 namespace {
 
 constexpr qsizetype maximumGitOutputBytes = 20 * 1024 * 1024;
+// Git with --progress reports at least once a second while it transfers,
+// resolves deltas or checks out files; this much silence means it is stuck.
+constexpr int gitTransferIdleMilliseconds = 120000;
 
 QString diffTooLargeMessage() {
   return QStringLiteral("Diff is too large to preview (limit: 20 MiB).");
@@ -39,6 +42,23 @@ struct FileStats {
 QString trimEnd(QString value) {
   while (!value.isEmpty() && value.back().isSpace()) value.chop(1);
   return value;
+}
+
+// Drops the progress meters (\r-separated updates such as "Receiving objects:
+// 45% (…)") and "Cloning into" from a transfer's stderr, keeping its errors.
+QString withoutProgress(const QString& value) {
+  static const QRegularExpression meter(
+      QStringLiteral(R"(^(remote: )?(Total \d|[A-Za-z][A-Za-z ]*:\s+(\d+% \(|\d+, done\.)))"));
+  static const QRegularExpression cloning(QStringLiteral(R"(^Cloning into )"));
+  QStringList kept;
+  for (const auto& line : value.split(QRegularExpression(QStringLiteral(R"([\r\n]+)")), Qt::SkipEmptyParts)) {
+    const auto trimmed = line.trimmed();
+    if (trimmed.isEmpty() || trimmed == QStringLiteral("remote:") || meter.match(trimmed).hasMatch() ||
+        cloning.match(trimmed).hasMatch())
+      continue;
+    kept.push_back(trimmed);
+  }
+  return kept.join(u'\n');
 }
 
 QString cleanGitError(QString value) {
@@ -340,6 +360,25 @@ QString GitService::runGitWithoutRepository(
     return trimEnd(QString::fromUtf8(ProcessRunner::run(request).standardOutput));
   } catch (const ProcessError& error) {
     throw ProcessError(cleanGitError(error.qMessage()), error.result());
+  }
+}
+
+QString GitService::runGitTransfer(const QString& repositoryPath, const QStringList& arguments,
+                                   const QProcessEnvironment& overrides,
+                                   const QString& workingDirectory) const {
+  QStringList processArguments;
+  if (!repositoryPath.isEmpty()) processArguments = {QStringLiteral("-C"), repositoryPath};
+  processArguments.append(arguments);
+  ProcessRequest request{gitExecutable(), processArguments};
+  request.workingDirectory = repositoryPath.isEmpty() ? workingDirectory : QString{};
+  request.environment = gitProcessEnvironment(overrides);
+  request.timeoutMilliseconds = 0;
+  request.idleTimeoutMilliseconds = gitTransferIdleMilliseconds;
+  request.maximumOutputBytes = maximumGitOutputBytes;
+  try {
+    return trimEnd(QString::fromUtf8(ProcessRunner::run(request).standardOutput));
+  } catch (const ProcessError& error) {
+    throw ProcessError(cleanGitError(withoutProgress(error.qMessage())), error.result());
   }
 }
 
@@ -1179,11 +1218,11 @@ void GitService::fetchOrigin(const QString& repositoryPath, const QString& token
     environment.insert(QStringLiteral("RELAY_GIT_TOKEN"), token);
     environment.insert(QStringLiteral("RELAY_GIT_USERNAME"), username);
   }
-  arguments.append({QStringLiteral("fetch"), QStringLiteral("origin")});
+  arguments.append({QStringLiteral("fetch"), QStringLiteral("--progress"), QStringLiteral("origin")});
   if (allBranches)
     arguments.append({QStringLiteral("--no-prune"), QStringLiteral("+refs/heads/*:refs/remotes/origin/*")});
   else arguments.append(QStringLiteral("--prune"));
-  static_cast<void>(runGit(repositoryPath, arguments, environment));
+  static_cast<void>(runGitTransfer(repositoryPath, arguments, environment));
 }
 
 void GitService::pushOrigin(const QString& repositoryPath, const QString& token,
@@ -1220,17 +1259,17 @@ void GitService::pushOrigin(const QString& repositoryPath, const QString& token,
     environment.insert(QStringLiteral("RELAY_GIT_TOKEN"), token);
     environment.insert(QStringLiteral("RELAY_GIT_USERNAME"), username);
   }
-  arguments.append({QStringLiteral("push"), QStringLiteral("--set-upstream")});
+  arguments.append({QStringLiteral("push"), QStringLiteral("--progress"), QStringLiteral("--set-upstream")});
   if (forceExpected.isEmpty()) {
     arguments.append({QStringLiteral("origin"), QStringLiteral("HEAD")});
-    static_cast<void>(runGit(repositoryPath, arguments, environment));
+    static_cast<void>(runGitTransfer(repositoryPath, arguments, environment));
     return;
   }
   const auto target = QStringLiteral("refs/heads/") + branch;
   arguments.append({QStringLiteral("--force-with-lease=%1:%2").arg(target, forceExpected),
                     QStringLiteral("origin"), QStringLiteral("HEAD:") + target});
   try {
-    static_cast<void>(runGit(repositoryPath, arguments, environment));
+    static_cast<void>(runGitTransfer(repositoryPath, arguments, environment));
   } catch (const ProcessError& failure) {
     if (!failure.qMessage().contains(QStringLiteral("stale info")) &&
         !failure.result().standardError.contains("stale info")) throw;
@@ -1369,8 +1408,8 @@ Repository GitService::cloneRepository(const QString& remoteUrl, const QString& 
   }
   arguments.append({QStringLiteral("clone"), QStringLiteral("--progress"), QStringLiteral("--"),
                     remoteUrl, destinationPath});
-  static_cast<void>(runGitWithoutRepository(arguments, environment,
-                                             QFileInfo(destinationPath).absolutePath()));
+  static_cast<void>(runGitTransfer({}, arguments, environment,
+                                    QFileInfo(destinationPath).absolutePath()));
   return readRepository(destinationPath);
 }
 
