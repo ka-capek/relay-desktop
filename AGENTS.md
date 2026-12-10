@@ -1315,7 +1315,45 @@ Match verification effort to risk.
   suites: the v0.5.4 tag build failed a 5-second wait under parallel load.
   The main-window and dialogs suites also set `QTest::defaultTryTimeout` to
   30 s, so a plain `QTRY_COMPARE`/`QTRY_VERIFY` there is not a 5-second wait
-  (run 43299170578 failed one).
+  (run 43299170578 failed one). The Git workflow suite does the same since a
+  Windows runner needed 5.2 s for one of its waits (run 48324902431).
+
+The workflow also runs on every push to `main` that touches those paths, so
+each merged commit has its own tested installers. A newer push to a pull
+request cancels that pull request's running check; runs on `main` and on tags
+are never cancelled. Its caches, all on GitHub's Actions cache:
+
+- **Qt.** `jurplel/install-qt-action` caches macOS and Linux. Windows
+  restores `$RUNNER_TEMP/relay-qt` with `actions/cache`, keyed on Qt 6.11.1,
+  `win64_msvc2022_64`, aqt 3.3.0 and the hash of `install_ci_qt_windows.py`
+  and `aqt-windows.ini`; a miss installs through aqt, which verifies every
+  download, and the SDK is saved only by a successful job.
+- **Compiler output.** ccache (release archive pinned by version and SHA-256
+  in the workflow) is the `CMAKE_CXX_COMPILER_LAUNCHER` of every build tree
+  in the job, including the source installers' Release builds; those steps
+  set `CCACHE_BASEDIR` to the installer's cache folder because each build
+  uses a fresh `work.XXXXXX` folder there. Every run saves
+  `ccache-<target>-<run id>-<attempt>`, even after a failure, and restores
+  the newest entry of its target (from the branch, else from `main`). ccache
+  hashes the compiler, flags and preprocessed sources, so a hit is the same
+  object a fresh compile would produce.
+
+`test-preview-windows.ps1` compiles the 0.5.1 fixture and the real Inno
+Setup installer side by side. The real one takes 90–160 s, mostly LZMA2
+compression; the fixture passes `/DCompression=none` (the only use of that
+`windows.iss` define), since it only has to install an older version. It
+waits for the installed app's `--smoke-test` with `Start-Process -Wait`:
+`&` neither waits for a GUI program nor sets `$LASTEXITCODE`, so before
+2026-12-09 that check read Inno Setup's exit code instead.
+
+Measured on 2026-12-09, PR run 48308389451 (before) against 48332397866
+(warm caches, after), in seconds: Windows Qt 40 → 9, Windows build 94 → 20,
+Windows source installer 120 → 42, Windows preview installer 222 → 149
+(fixture compile 88 → 10); macOS build 86 → 15 and installer 107 → 50; Linux
+build 83 → 9 and installer 64 → 17. Jobs: Windows 804 → 582, macOS
+332 → 226, Linux 274 → 128. Windows `ctest` is unchanged and varies with
+the runner from 176 to 358 s; it is now most of the Windows job. A tag on a
+commit whose `main` run passed skips the matrix (about 11 minutes before).
 
 Git fixtures should cover, as relevant: clean, modified, untracked, binary,
 no commits, with and without `origin` and upstream, local and remote-only
@@ -1452,12 +1490,21 @@ location without an uninstall. CI verifies the DMG and launches its copied app.
 1. Set the version in `CMakeLists.txt` (`project(RelayNative VERSION ...)`).
 2. Update the version mentioned in README's Download section and section 3.
 3. Merge to `main` through a pull request and wait for the native CI run on
-   every platform to pass.
-4. Push the tag: `git tag v<version> && git push origin v<version>`. The
-   workflow builds and tests every platform again, checks the tag matches
-   `CMakeLists.txt` (ignoring a `-suffix`), and publishes a release with the
-   DMG, the Windows setup, the Linux archive and `SHA256SUMS.txt`; a suffixed tag is a
-   prerelease.
+   every platform to pass. The merge starts another run on `main` for the
+   merged commit.
+4. Tag that merged commit: `git tag v<version> && git push origin v<version>`.
+   The tag run's **Find verified installers** job looks for a successful push
+   run on `main` of `native.yml` for exactly the tagged SHA (waiting up to 45
+   minutes if it is still running) that still has all three installer
+   artifacts. If it finds one, the build matrix is skipped and the release job
+   downloads that run's installers, after checking again that the run's head
+   SHA, branch, event, conclusion and workflow match. Otherwise (a tag on
+   another commit, a failed or expired main run) the tag builds and tests
+   every platform as before. Either way the release job checks the tag
+   matches `CMakeLists.txt` (ignoring a `-suffix`) and publishes the DMG, the
+   Windows setup, the Linux archive and `SHA256SUMS.txt`; a suffixed tag is a
+   prerelease. A pull request's run never feeds a release: it tests the
+   synthetic merge commit, not the commit on `main`.
 5. Install each installer on a real machine and smoke-test: startup, Git/gh
    check, sign-in, a clone, a commit, fetch/pull/push.
 6. Edit the generated release notes if needed.

@@ -32,8 +32,10 @@ below). 0.6.1 is the first release with a Linux build.
 Releases provide a Windows **Relay-Native-Setup-<version>-x64.exe**
 and an Apple Silicon **Relay-Native-<version>-arm64.dmg**, with a
 `SHA256SUMS.txt`. These are unsigned distributions with the bundled tools
-described above. Pushing a `v<version>` tag builds, tests and publishes them
-from CI; a tag with a suffix such as `v0.6.1-rc1` becomes a prerelease.
+described above. Pushing a `v<version>` tag publishes them from CI: a tag on
+a `main` commit reuses the installers that commit's CI run on `main` built and
+tested, and any other tag builds and tests every platform first. A tag with a
+suffix such as `v0.6.1-rc1` becomes a prerelease.
 
 On Windows, the wizard lets you choose the install folder and optionally add a
 desktop shortcut. Subsequent installers remember that folder and update the

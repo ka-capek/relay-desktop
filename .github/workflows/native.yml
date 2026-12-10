@@ -2,12 +2,20 @@ name: Native desktop validation
 
 on:
   workflow_dispatch:
-  # A version tag builds, tests and packages every platform, then the
-  # release job publishes the installers (a prerelease for a suffixed tag
-  # such as v0.6.1-rc1).
+  # A push to main builds, tests and packages the merged commit; its
+  # installers are what a version tag on that exact commit publishes. A tag
+  # on any other commit (or one whose main run failed) builds everything
+  # again first. Paths do not filter tag pushes.
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+    paths:
+      - 'native/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - '.github/workflows/native.yml'
   pull_request:
     paths:
       - 'native/**'
@@ -18,9 +26,75 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its running check. Runs on main
+# and on tags are never cancelled: a tag may reuse any main commit's run.
+concurrency:
+  group: native-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CCACHE_VERSION: 4.14.3
+
 jobs:
+  # On a version tag, look for the push run on main that built, tested and
+  # packaged exactly the tagged commit. If it is still running, wait for it.
+  # Without a successful run that still has all three installer artifacts,
+  # run-id stays empty and the native job below builds everything again.
+  verified:
+    name: Find verified installers
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+    steps:
+      - name: Find the main run for this commit
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          deadline=$((SECONDS + 45 * 60))
+          while :; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/native.yml/runs?event=push&branch=main&head_sha=$SHA&per_page=50" \
+              --jq '[.workflow_runs[] | select(.head_sha == env.SHA and .head_branch == "main" and .event == "push"
+                     and .path == ".github/workflows/native.yml" and .repository.full_name == env.GITHUB_REPOSITORY)]')
+            id=$(jq -r '[.[] | select(.status == "completed" and .conclusion == "success")] | sort_by(.run_number) | last | .id // empty' <<<"$runs")
+            pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
+            if [ -n "$id" ]; then
+              names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?per_page=100" \
+                --jq '[.artifacts[] | select(.expired | not) | .name] | join(" ")')
+              for name in Relay-Native-macos-debug-installers Relay-Native-windows-debug-installers Relay-Native-linux-debug-installers; do
+                case " $names " in *" $name "*) ;; *) echo "Run $id has no artifact $name; building again."; id=''; break ;; esac
+              done
+              if [ -n "$id" ]; then
+                echo "Reusing the installers of run $id for $SHA."
+                echo "run-id=$id" >> "$GITHUB_OUTPUT"
+              fi
+              break
+            fi
+            if [ "$pending" = 0 ]; then
+              echo "No successful main run for $SHA; building again."
+              break
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "The main run for $SHA did not finish in time; building again."
+              break
+            fi
+            echo "Waiting for the main run of $SHA to finish."
+            sleep 30
+          done
+
   native:
     name: ${{ matrix.target }} / Qt 6.11.1
+    needs: verified
+    # Runs unless a tag found verified installers (verified is skipped on
+    # every other event, which leaves run-id empty).
+    if: ${{ !cancelled() && needs.verified.result != 'failure' && needs.verified.outputs.run-id == '' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -79,12 +153,28 @@ jobs:
           target: desktop
           arch: ${{ matrix.qt-arch }}
           cache: true
+      # The key names everything that decides the SDK's contents. A miss
+      # installs through aqt, which verifies every download.
+      - name: Restore Windows Qt
+        id: windows-qt
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/relay-qt
+          key: qt-6.11.1-windows-win64_msvc2022_64-aqt3.3.0-${{ hashFiles('native/tools/install_ci_qt_windows.py', 'native/tools/aqt-windows.ini') }}
       - name: Install Windows Qt
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python -m pip install aqtinstall==3.3.0
-          python native/tools/install_ci_qt_windows.py
+          if ('${{ steps.windows-qt.outputs.cache-hit }}' -eq 'true') {
+            $root = Join-Path $env:RUNNER_TEMP 'relay-qt/6.11.1/msvc2022_64'
+            if (!(Test-Path "$root/lib/cmake/Qt6/Qt6Config.cmake")) { throw "Cached Qt is incomplete: $root" }
+            "QT_ROOT_DIR=$($root.Replace('\', '/'))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "$root/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            python -m pip install aqtinstall==3.3.0
+            python native/tools/install_ci_qt_windows.py
+          }
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         if: runner.os == 'Windows'
         with:
@@ -106,11 +196,56 @@ jobs:
       - name: Record Linux compiler
         if: runner.os == 'Linux'
         run: clang++-20 --version
+      # ccache serves the Debug build and the installers' Release builds.
+      # CMake reads the launcher from the environment for every build tree.
+      - name: Install ccache
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) asset=ccache-$CCACHE_VERSION-windows-x86_64.zip; digest=c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd ;;
+            macOS) asset=ccache-$CCACHE_VERSION-darwin.tar.gz; digest=764dd2a8100ff83e6bbd7b9a1e2016cc401be34bee8a70ea99698186622c34d5 ;;
+            *) asset=ccache-$CCACHE_VERSION-linux-x86_64-glibc.tar.xz; digest=c94a5688546883eee4c87764b34fa2eb18a4879421a51589c37538aed6312dfc ;;
+          esac
+          temp=$RUNNER_TEMP
+          if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -m "$temp"); fi
+          dir="$temp/ccache-tool"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/$asset" "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$asset"
+          actual=$(python -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$dir/$asset")
+          [ "$actual" = "$digest" ] || { echo "ccache digest mismatch: $actual" >&2; exit 1; }
+          case "$asset" in
+            *.zip) python -m zipfile -e "$dir/$asset" "$dir" ;;
+            *) python -m tarfile -e "$dir/$asset" "$dir" ;;
+          esac
+          bin="$dir/${asset%%.tar.*}"
+          bin="${bin%.zip}"
+          chmod +x "$bin/ccache" 2>/dev/null || true
+          "$bin/ccache" --version | head -1
+          echo "$bin" >> "$GITHUB_PATH"
+          {
+            echo "CCACHE_DIR=$temp/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime,time_macros"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+      # Every run saves its own entry; the newest entry of the same target
+      # (from this branch, or else from main) seeds the next run.
+      - name: Restore compiler cache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ matrix.target }}-
       - name: Configure
         shell: bash
         run: cmake --preset "${{ matrix.target }}" -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
       - name: Build
-        run: cmake --build --preset ${{ matrix.target }} --parallel 3
+        shell: bash
+        run: |
+          ccache --zero-stats
+          cmake --build --preset ${{ matrix.target }} --parallel 3
+          ccache --show-stats
       - name: Deploy Windows test runtime
         if: runner.os == 'Windows'
         shell: pwsh
@@ -164,12 +299,15 @@ jobs:
         run: |
           case "$RUNNER_OS" in Windows) platform=win-x64 ;; macOS) platform=mac-arm64 ;; *) platform=linux-x64 ;; esac
           python native/tools/fetch_runtimes.py --platform "$platform" --output "$RUNNER_TEMP/relay-runtimes"
+      # The installers build in a fresh work.XXXXXX folder under their cache;
+      # a base directory there lets ccache reuse objects across those folders.
       - name: Validate Apple Silicon installer
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         shell: bash
         run: |
+          export CCACHE_BASEDIR="$HOME/Library/Caches/RelayNativeInstaller"
           bash native/tools/install-macos.sh --source "$GITHUB_WORKSPACE" --qt-dir "$QT_ROOT_DIR" --runtimes "$RUNNER_TEMP/relay-runtimes" --no-open
           "$HOME/Applications/Relay Native.app/Contents/Resources/gh/gh" --version
           /usr/bin/open -W "$HOME/Applications/Relay Native.app" --args --smoke-test
@@ -179,6 +317,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $env:CCACHE_BASEDIR = Join-Path $env:LOCALAPPDATA 'RelayNativeInstaller'
           ./native/tools/install-windows.ps1 -Source $PWD -QtDir $env:QT_ROOT_DIR -Runtimes "$env:RUNNER_TEMP/relay-runtimes" -NoOpen
           $app = "$env:LOCALAPPDATA/Programs/Relay Native"
           # The bundled tools must work on their own, from the installed location.
@@ -195,6 +334,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          case "${XDG_CACHE_HOME:-}" in /*) cache="$XDG_CACHE_HOME" ;; *) cache="$HOME/.cache" ;; esac
+          export CCACHE_BASEDIR="$cache/relay-native-installer"
           version=$(sed -n 's/^  VERSION \(.*\)$/\1/p' CMakeLists.txt)
           bash native/tools/install-linux.sh --source "$GITHUB_WORKSPACE" --qt-dir "$QT_ROOT_DIR" \
             --runtimes "$RUNNER_TEMP/relay-runtimes" --compiler clang++-20 \
@@ -230,6 +371,16 @@ jobs:
           if (!(Test-Path $compiler)) { throw 'Inno Setup 6 is required on the Windows runner' }
           $version = (Select-String -Path CMakeLists.txt -Pattern '^  VERSION (.+)$').Matches.Groups[1].Value
           ./native/tools/test-preview-windows.ps1 -Compiler $compiler -Payload $env:RELAY_WINDOWS_PAYLOAD -Version $version -Output "$PWD/build-native/preview-installers"
+      - name: Compiler cache statistics
+        if: always() && steps.ccache-restore.outcome == 'success'
+        shell: bash
+        run: ccache --show-stats
+      - name: Save compiler cache
+        if: always() && steps.ccache-restore.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload preview installers
         uses: actions/upload-artifact@v4
         with:
@@ -267,10 +418,16 @@ jobs:
 
   release:
     name: Publish release
-    needs: native
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verified, native]
+    # Publishes either this run's installers or those verified by the main
+    # run for the same commit, never anything else.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.verified.result == 'success'
+      && (needs.native.result == 'success'
+          || (needs.native.result == 'skipped' && needs.verified.outputs.run-id != '')) }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v4
@@ -284,11 +441,34 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Confirm where the installers come from
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSED: ${{ needs.verified.outputs.run-id }}
+        run: |
+          if [ -z "$REUSED" ]; then
+            echo "Publishing the installers built by this run."
+            echo "run-id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          read -r sha branch event conclusion path < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSED" \
+            --jq '"\(.head_sha) \(.head_branch) \(.event) \(.conclusion) \(.path)"')
+          if [ "$sha" != "$GITHUB_SHA" ] || [ "$branch" != main ] || [ "$event" != push ] \
+             || [ "$conclusion" != success ] || [ "$path" != .github/workflows/native.yml ]; then
+            echo "Run $REUSED is not a successful main run of $GITHUB_SHA ($sha $branch $event $conclusion $path)" >&2
+            exit 1
+          fi
+          echo "Publishing the installers of run $REUSED, verified for $GITHUB_SHA."
+          echo "run-id=$REUSED" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           pattern: Relay-Native-*-installers
           path: release
           merge-multiple: true
+          run-id: ${{ steps.source.outputs.run-id }}
+          github-token: ${{ github.token }}
       - name: Create the release
         shell: bash
         env:
