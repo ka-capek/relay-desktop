@@ -1,15 +1,25 @@
 #include "relay/git_service.hpp"
 #include "relay/process_runner.hpp"
 
+#include <QByteArray>
+#include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFuture>
+#include <QImage>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QStandardPaths>
 #include <QSet>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThreadPool>
+#include <QtConcurrentRun>
+
+#include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -94,6 +104,54 @@ const relay::ChangedFile& fileNamed(const QList<relay::ChangedFile>& files,
   return *iterator;
 }
 
+QStringList hashesOf(const QList<relay::HistoryCommit>& commits) {
+  QStringList hashes;
+  for (const auto& commit : commits) hashes.append(commit.fullHash);
+  return hashes;
+}
+
+// Input for fast-import, where one Git process creates thousands of commits.
+// They have no files and are all on main; the last one becomes its tip.
+struct CommitStream {
+  // Returns the commit's number, by which later commits name it as a parent.
+  int add(const qint64 committed, const QList<int>& parents = {}, QByteArray message = {}, const QByteArray& author = {}) {
+    ++count;
+    if (message.isEmpty()) message = "commit " + QByteArray::number(count);
+    text += "commit refs/heads/main\nmark :" + QByteArray::number(count) + "\n";
+    if (!author.isEmpty()) text += "author " + author + "\n";
+    text += "committer Fixture <fixture@example.test> " + QByteArray::number(committed) + " +0000\ndata " +
+            QByteArray::number(message.size()) + "\n" + message + "\n";
+    if (count == 1 && !base.isEmpty()) text += "from " + base + "\n";
+    for (qsizetype index = 0; index < parents.size(); ++index)
+      text += QByteArray(index == 0 ? "from :" : "merge :") + QByteArray::number(parents.at(index)) + "\n";
+    text += "\n";
+    return count;
+  }
+
+  QByteArray base;  // existing commit the first one continues from, if any
+  QByteArray text;
+  int count{};
+};
+
+void importCommits(const QString& root, const QByteArray& stream) {
+  relay::ProcessRequest request{QStringLiteral("git"), {QStringLiteral("-C"), root, QStringLiteral("fast-import"), QStringLiteral("--quiet")}};
+  request.standardInput = stream;
+  static_cast<void>(relay::ProcessRunner::run(request));
+}
+
+// Reads a branch's whole history page by page in date order, as scrolling does.
+QStringList pagedHashes(const relay::GitService& service, const QString& root, const int pageSize) {
+  auto page = service.readHistoryPage(root, 0, pageSize, {}, false, {}, false);
+  auto hashes = hashesOf(page.commits);
+  while (!page.endOfHistory && !page.commits.isEmpty()) {
+    page = service.readHistoryPage(root, static_cast<int>(hashes.size()), pageSize, page.anchor, false, {}, false);
+    hashes.append(hashesOf(page.commits));
+  }
+  return hashes;
+}
+
+constexpr qint64 importStart = 1700000000;
+
 }  // namespace
 
 class GitServiceTest final : public QObject {
@@ -170,7 +228,7 @@ class GitServiceTest final : public QObject {
     QCOMPARE(service.originRemoteUrl(root.path(), true), QStringLiteral("https://github.com/team/repo.git"));
     runGit(root.path(), {QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("--add"),
                         QStringLiteral("--push"), QStringLiteral("origin"), QStringLiteral("https://example.test/other.git")});
-    QVERIFY_EXCEPTION_THROWN(service.originRemoteUrl(root.path(), true), relay::ProcessError);
+    QVERIFY_THROWS_EXCEPTION(relay::ProcessError, static_cast<void>(service.originRemoteUrl(root.path(), true)));
   }
 
   void credentialHelperScopesSecretsToGithubAndTreatsHandlesAsData() {
@@ -251,7 +309,7 @@ class GitServiceTest final : public QObject {
     QCOMPARE(runGit(root.path(), {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}), original);
     QCOMPARE(service.readHistoryPage(root.path()).commits.size(), 1);
     QCOMPARE(service.readHistoryPage(root.path(), 0, 50, {}, true).commits.size(), 2);
-    QVERIFY_EXCEPTION_THROWN(service.readHistoryPage(root.path(), 0, 50, {}, false, QStringLiteral("--all")), relay::ProcessError);
+    QVERIFY_THROWS_EXCEPTION(relay::ProcessError, static_cast<void>(service.readHistoryPage(root.path(), 0, 50, {}, false, QStringLiteral("--all"))));
     service.createBranch(root.path(), QStringLiteral("review"), QStringLiteral("refs/remotes/gitea/remote-only"));
     QCOMPARE(runGit(root.path(), {QStringLiteral("rev-parse"), QStringLiteral("HEAD")}), remote);
     QCOMPARE(service.readRepository(root.path()).branch, QStringLiteral("review"));
@@ -266,8 +324,8 @@ class GitServiceTest final : public QObject {
     service.createBranch(root.path(), QStringLiteral("feature/test"));
     QCOMPARE(service.readRepository(root.path()).branch, QStringLiteral("feature/test"));
     service.switchBranch(root.path(), QStringLiteral("main"));
-    QVERIFY_EXCEPTION_THROWN(service.createBranch(root.path(), QStringLiteral("--force")), relay::ProcessError);
-    QVERIFY_EXCEPTION_THROWN(service.switchBranch(root.path(), QStringLiteral("--detach")), relay::ProcessError);
+    QVERIFY_THROWS_EXCEPTION(relay::ProcessError, static_cast<void>(service.createBranch(root.path(), QStringLiteral("--force"))));
+    QVERIFY_THROWS_EXCEPTION(relay::ProcessError, static_cast<void>(service.switchBranch(root.path(), QStringLiteral("--detach"))));
     QCOMPARE(service.readRepository(root.path()).branch, QStringLiteral("main"));
   }
 
@@ -656,6 +714,162 @@ class GitServiceTest final : public QObject {
         static_cast<void>(service.searchHistory(root.path(), QStringLiteral("x"), false, QStringLiteral("--all"))));
   }
 
+  void expandedSearchKeepsTheResultsBeforeIt() {
+    // Author dates run backwards, and in the second round commit dates are
+    // shuffled: neither may put a commit between results already shown.
+    for (const bool shuffled : {false, true}) {
+      QTemporaryDir root;
+      initRepository(root.path());
+      CommitStream history;
+      QList<int> parents;
+      for (int index = 0; index < 60; ++index) {
+        const auto author = QByteArray(index % 5 == 0 ? "Needle Smith" : "Ada Lovelace") + " <author@example.test> " +
+                            QByteArray::number(importStart - 60 * index) + " +0000";
+        const auto message = QByteArray(index % 3 == 0 ? "Thread the needle" : "Something else");
+        parents = {history.add(importStart + 60 * (shuffled ? index * 37 % 60 : index), parents, message, author)};
+      }
+      importCommits(root.path(), history.text);
+      // 20 messages and 12 authors match, 4 commits through both.
+      QStringList expected;
+      for (const auto& line : runGit(root.path(), {QStringLiteral("log"), QStringLiteral("--format=%H %an %s")}).split(u'\n'))
+        if (line.contains(QStringLiteral("needle"), Qt::CaseInsensitive)) expected.append(line.section(u' ', 0, 0));
+      QCOMPARE(expected.size(), 28);
+
+      const relay::GitService service;
+      QStringList shown;
+      for (const int limit : {5, 10, 28}) {
+        const auto result = service.searchHistory(root.path(), QStringLiteral("needle"), false, {}, limit);
+        const auto found = hashesOf(result.commits);
+        QCOMPARE(found.size(), limit);
+        QCOMPARE(result.truncated, limit < expected.size());
+        QCOMPARE(found.first(shown.size()), shown);
+        QCOMPARE(QSet<QString>(found.cbegin(), found.cend()).size(), found.size());
+        if (!shuffled) QCOMPARE(found, expected.first(limit));
+        shown = found;
+      }
+      shown.sort();
+      expected.sort();
+      QCOMPARE(shown, expected);
+    }
+  }
+
+  void searchLimitHasADefaultAndAMaximum() {
+    QTemporaryDir root;
+    initRepository(root.path());
+    CommitStream history;
+    auto tip = history.add(importStart);
+    while (history.count < 5001) tip = history.add(importStart + history.count, {tip});
+    importCommits(root.path(), history.text);
+    const relay::GitService service;
+    const auto initial = service.searchHistory(root.path(), QStringLiteral("commit"));
+    QCOMPARE(initial.commits.size(), 200);
+    QVERIFY(initial.truncated);
+    const auto maximum = service.searchHistory(root.path(), QStringLiteral("commit"), false, {}, std::numeric_limits<int>::max());
+    QCOMPARE(maximum.commits.size(), 5000);
+    QVERIFY(maximum.truncated);
+    QCOMPARE(hashesOf(maximum.commits).first(200), hashesOf(initial.commits));
+  }
+
+  void comparesAMergeWithTheChosenParent() {
+    QTemporaryDir root;
+    initRepository(root.path());
+    const auto git = [&root](const QStringList& arguments) { return runGit(root.path(), arguments); };
+    const auto shared = QStringLiteral("shared.txt");
+    const auto side = QStringLiteral("side.txt");
+    const auto main = QStringLiteral("main.txt");
+    const auto image = QStringLiteral("image.png");
+    const auto writeShared = [&](const QByteArray& first, const QByteArray& last) {
+      writeFile(root.filePath(shared), first + "\n2\n3\n4\n5\n6\n7\n8\n" + last + "\n");
+    };
+    QImage picture(8, 8, QImage::Format_ARGB32);
+    picture.fill(Qt::red);
+    QVERIFY(picture.save(root.filePath(image)));
+    writeShared("first", "last");
+    commitAll(root.path(), QStringLiteral("Root"));
+    git({QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("-c"), QStringLiteral("side")});
+    writeShared("first", "last from side");
+    writeFile(root.filePath(side), QByteArrayLiteral("side\n"));
+    commitAll(root.path(), QStringLiteral("Side"));
+    git({QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("main")});
+    writeShared("first from main", "last");
+    writeFile(root.filePath(main), QByteArrayLiteral("main\n"));
+    picture.fill(Qt::blue);
+    QVERIFY(picture.save(root.filePath(image)));
+    commitAll(root.path(), QStringLiteral("Main"));
+    git({QStringLiteral("merge"), QStringLiteral("-q"), QStringLiteral("--no-ff"), QStringLiteral("-m"), QStringLiteral("Merge"), QStringLiteral("side")});
+    // The merge, its parents, its tree and the root commit.
+    const auto names = git({QStringLiteral("rev-parse"), QStringLiteral("HEAD"), QStringLiteral("HEAD^1"), QStringLiteral("HEAD^2"),
+                            QStringLiteral("HEAD^{tree}"), QStringLiteral("HEAD~2")}).split(u'\n');
+    QCOMPARE(names.size(), 5);
+    const auto merge = names.at(0);
+    const auto ordinary = names.at(2);
+    const auto rootHash = names.at(4);
+
+    const relay::GitService service;
+    const auto pathsOf = [](const relay::CommitDetail& detail) {
+      QStringList paths;
+      for (const auto& file : detail.files) paths.append(file.path);
+      return paths;
+    };
+    // Parent 1 is main, so the merge brought in what side had changed.
+    const auto first = service.readCommitDetail(root.path(), merge);
+    QCOMPARE(first.parentIndex, 1);
+    QCOMPARE(first.parents, names.mid(1, 2));
+    QCOMPARE(pathsOf(first), QStringList({shared, side}));
+    QCOMPARE(first.added, 2);
+    QCOMPARE(first.removed, 1);
+    const auto fromSide = service.readCommitFileDiff(root.path(), merge, shared);
+    QVERIFY(fromSide.contains(QStringLiteral("-last\n+last from side")));
+    QVERIFY(!fromSide.contains(QStringLiteral("+first")));
+
+    // Parent 2 is side, so it brought in what main had changed.
+    const auto second = service.readCommitDetail(root.path(), merge, 2);
+    QCOMPARE(second.parentIndex, 2);
+    QCOMPARE(second.fullHash, first.fullHash);
+    QCOMPARE(second.parents, first.parents);
+    QCOMPARE(pathsOf(second), QStringList({image, main, shared}));
+    QVERIFY(fileNamed(second.files, main).status == relay::FileStatus::added);
+    const auto fromMain = service.readCommitFileDiff(root.path(), merge, shared, 2);
+    QVERIFY(fromMain.contains(QStringLiteral("-first\n+first from main")));
+    QVERIFY(!fromMain.contains(QStringLiteral("+last")));
+    // The image before is the chosen parent's, not the first one's.
+    const auto preview = service.readFilePreview(root.path(), image, merge, 2);
+    QCOMPARE(preview.before.pixelColor(0, 0), QColor(Qt::red));
+    QCOMPARE(preview.after.pixelColor(0, 0), QColor(Qt::blue));
+
+    // A merge of three branches has a third parent, here the root commit.
+    const auto octopus = git({QStringLiteral("commit-tree"), names.at(3), QStringLiteral("-p"), names.at(1), QStringLiteral("-p"), names.at(2),
+                              QStringLiteral("-p"), rootHash, QStringLiteral("-m"), QStringLiteral("Octopus")});
+    QCOMPARE(pathsOf(service.readCommitDetail(root.path(), octopus, 3)), QStringList({image, main, shared, side}));
+
+    // A root commit compares with nothing, as its only choice.
+    const auto rootDetail = service.readCommitDetail(root.path(), rootHash, 1);
+    QVERIFY(rootDetail.isRoot);
+    QCOMPARE(pathsOf(rootDetail), QStringList({image, shared}));
+    QVERIFY(service.readCommitFileDiff(root.path(), rootHash, shared, 1).contains(QStringLiteral("+first")));
+
+    // Any other parent is refused, whatever asks for it.
+    const auto refuses = [](const int parentIndex, const auto& read) {
+      try {
+        read(parentIndex);
+      } catch (const relay::ProcessError& error) {
+        return error.qMessage() == QStringLiteral("This commit has no parent %1.").arg(parentIndex);
+      }
+      return false;
+    };
+    const auto detailOf = [&](const QString& hash) {
+      return [&service, &root, hash](const int parentIndex) { static_cast<void>(service.readCommitDetail(root.path(), hash, parentIndex)); };
+    };
+    QVERIFY(refuses(0, detailOf(merge)));
+    QVERIFY(refuses(-1, detailOf(merge)));
+    QVERIFY(refuses(3, detailOf(merge)));
+    QVERIFY(refuses(2, detailOf(ordinary)));
+    QVERIFY(refuses(0, detailOf(rootHash)));
+    QVERIFY(refuses(2, detailOf(rootHash)));
+    QVERIFY(refuses(0, [&](const int index) { static_cast<void>(service.readCommitFileDiff(root.path(), merge, shared, index)); }));
+    QVERIFY(refuses(3, [&](const int index) { static_cast<void>(service.readFilePreview(root.path(), shared, merge, index)); }));
+  }
+
   void pagesAcrossCachedHistoryWindowsWithoutGapsOrRepeats() {
     QTemporaryDir root;
     initRepository(root.path());
@@ -688,6 +902,186 @@ class GitServiceTest final : public QObject {
       }
       QCOMPARE(seen, expected);
     }
+  }
+
+  void datePagesContinueTheUnpagedWalk_data() {
+    QTest::addColumn<QByteArray>("stream");
+    QTest::addColumn<int>("count");
+    QTest::addColumn<int>("pageSize");
+    // Whether every window can continue the one before it, without counting
+    // from the tip again.
+    QTest::addColumn<bool>("continues");
+    // Windows hold 2,000 commits, so each history meets their end twice. With
+    // 70 commits to a page that happens in the middle of one.
+    {
+      CommitStream history;
+      auto tip = history.add(importStart);
+      while (history.count < 4000) tip = history.add(importStart + 60 * history.count, {tip});
+      QTest::newRow("linear, ending with a window") << history.text << history.count << 50 << true;
+    }
+    {
+      CommitStream history;
+      auto time = importStart;
+      auto tip = history.add(time);
+      while (history.count < 4300) {
+        auto left = tip;
+        auto right = tip;
+        for (int step = 0; step < 3; ++step) {
+          left = history.add(time += 60, {left});
+          right = history.add(time += 60, {right});
+        }
+        tip = history.add(time += 60, {left, right});
+      }
+      QTest::newRow("diamond merges") << history.text << history.count << 70 << true;
+    }
+    {
+      // Two lines that never meet before the root, and one finished at the
+      // beginning that is merged only at the tip.
+      CommitStream history;
+      auto time = importStart;
+      const auto root = history.add(time);
+      auto finished = root;
+      for (int step = 0; step < 3; ++step) finished = history.add(time += 60, {finished});
+      auto main = root;
+      auto side = root;
+      for (int step = 0; step < 2600; ++step) {
+        main = history.add(time += 60, {main});
+        if (step % 3 != 0) side = history.add(time += 60, {side});
+      }
+      history.add(time + 60, {main, side, finished});
+      QTest::newRow("long side branches") << history.text << history.count << 50 << true;
+    }
+    {
+      // Only the order in which Git finds commits decides here, and the short
+      // side of each merge reaches its base before the long side does.
+      CommitStream history;
+      auto tip = history.add(importStart);
+      while (history.count < 4300) {
+        const auto brief = history.add(importStart, {tip});
+        auto lengthy = tip;
+        for (int step = 0; step < 4; ++step) lengthy = history.add(importStart, {lengthy});
+        tip = history.add(importStart, {brief, lengthy});
+      }
+      QTest::newRow("equal timestamps") << history.text << history.count << 70 << true;
+    }
+    {
+      // Commits older than their parents, so Git prints the parents first.
+      CommitStream history;
+      auto time = importStart;
+      auto tip = history.add(time);
+      while (history.count < 4300) {
+        for (int step = 0; step < 10; ++step) tip = history.add(time += 60, {tip});
+        const auto behind = history.add(time - 1800, {tip});
+        tip = history.add(time += 60, {tip, behind});
+      }
+      QTest::newRow("a clock behind by half an hour") << history.text << history.count << 70 << true;
+    }
+    {
+      // The commits from 1990 come last, long after all of their ancestors,
+      // which a continuation then prints again by the thousand.
+      CommitStream history;
+      auto time = importStart;
+      auto tip = history.add(time);
+      while (history.count < 4300) {
+        for (int step = 0; step < 100; ++step) tip = history.add(time += 60, {tip});
+        const auto behind = history.add(631152000 + history.count, {tip});
+        tip = history.add(time += 60, {tip, behind});
+      }
+      QTest::newRow("a clock behind by decades") << history.text << history.count << 50 << false;
+    }
+  }
+
+  void datePagesContinueTheUnpagedWalk() {
+    QFETCH(QByteArray, stream);
+    QFETCH(int, count);
+    QFETCH(int, pageSize);
+    QFETCH(bool, continues);
+    QTemporaryDir root;
+    const auto repository = root.filePath(QStringLiteral("repository"));
+    QVERIFY(QDir().mkpath(repository));
+    initRepository(repository);
+    importCommits(repository, stream);
+    const auto expected = runGit(repository, {QStringLiteral("log"), QStringLiteral("--format=%H")}).split(u'\n');
+    QCOMPARE(expected.size(), count);
+
+    // Git's own trace tells how each window was read.
+    const auto traceFile = root.filePath(QStringLiteral("trace.txt"));
+    const auto previousTrace = qgetenv("GIT_TRACE");
+    qputenv("GIT_TRACE", traceFile.toUtf8());
+    const auto restoreTrace = qScopeGuard([&] {
+      if (previousTrace.isNull()) qunsetenv("GIT_TRACE"); else qputenv("GIT_TRACE", previousTrace);
+    });
+    const relay::GitService service;
+    const auto paged = pagedHashes(service, repository, pageSize);
+    QCOMPARE(paged, expected);
+    QCOMPARE(QSet<QString>(paged.cbegin(), paged.cend()).size(), paged.size());
+
+    // One walk for each window, and one more where a continuation fell short.
+    QFile trace(traceFile);
+    QVERIFY(trace.open(QIODevice::ReadOnly));
+    static const QRegularExpression walk(QStringLiteral("git log .*--skip=(\\d+)"));
+    QStringList skipped;
+    for (auto walks = walk.globalMatch(QString::fromUtf8(trace.readAll())); walks.hasNext();) skipped.append(walks.next().captured(1));
+    QVERIFY2(skipped.size() >= 2 && skipped.size() <= 5, qPrintable(skipped.join(u' ')));
+    QCOMPARE(skipped.count(QStringLiteral("0")) == skipped.size(), continues);
+
+    // The last page knows that it is the last, even if it fills its window.
+    const auto start = (count - 1) / pageSize * pageSize;
+    const auto last = service.readHistoryPage(repository, start, pageSize, expected.first(), false, {}, false);
+    QCOMPARE(hashesOf(last.commits), expected.mid(start));
+    QVERIFY(last.endOfHistory);
+  }
+
+  void datePagesAgreeAcrossThreadsAndServices() {
+    QTemporaryDir root;
+    initRepository(root.path());
+    CommitStream history;
+    auto time = importStart;
+    auto tip = history.add(time);
+    while (history.count < 4300) {
+      const auto behind = history.add(time - 1800, {tip});
+      tip = history.add(time += 60, {tip, behind});
+    }
+    importCommits(root.path(), history.text);
+    const auto expected = runGit(root.path(), {QStringLiteral("log"), QStringLiteral("--format=%H")}).split(u'\n');
+
+    // The controller's workers share one service and its windows.
+    const relay::GitService service;
+    QThreadPool workers;
+    const auto small = QtConcurrent::run(&workers, [&] { return pagedHashes(service, root.path(), 50); });
+    const auto uneven = QtConcurrent::run(&workers, [&] { return pagedHashes(service, root.path(), 70); });
+    QCOMPARE(small.result(), expected);
+    QCOMPARE(uneven.result(), expected);
+
+    // Another service has no windows before a page and counts to it instead.
+    const relay::GitService fresh;
+    const auto jump = fresh.readHistoryPage(root.path(), 2500, 50, expected.first(), false, {}, false);
+    QCOMPARE(hashesOf(jump.commits), expected.mid(2500, 50));
+    QVERIFY(!jump.endOfHistory);
+  }
+
+  void historySeparatorsInSubjectsCannotForgeCommits() {
+    QTemporaryDir root;
+    initRepository(root.path());
+    CommitStream older;
+    auto tip = older.add(importStart);
+    while (older.count < 100) tip = older.add(importStart + older.count, {tip});
+    importCommits(root.path(), older.text);
+    const auto parent = runGit(root.path(), {QStringLiteral("rev-parse"), QStringLiteral("main")}).toLatin1();
+    // The last subject in the window contains the old separators and
+    // pretends to be the next commit, with a parent that does not exist.
+    CommitStream newer{parent, {}, 0};
+    tip = newer.add(importStart + 200, {}, "Forged\x1e" + parent + "\x1f" + parent.left(7) + "\x1f" + QByteArray(40, 'd') + "\x1fPretended");
+    while (newer.count < 2000) tip = newer.add(importStart + 200 + newer.count, {tip});
+    importCommits(root.path(), newer.text);
+
+    const relay::GitService service;
+    const auto expected = runGit(root.path(), {QStringLiteral("log"), QStringLiteral("--format=%H")}).split(u'\n');
+    QCOMPARE(pagedHashes(service, root.path(), 50), expected);
+    const auto result = service.searchHistory(root.path(), QStringLiteral("Forged"));
+    QCOMPARE(result.commits.size(), 1);
+    QCOMPARE(result.commits.first().fullHash, expected.at(1999));
+    QVERIFY(result.commits.first().title.endsWith(QStringLiteral("Pretended")));
   }
 
   void pagesAnchoredHistoryAndDescribesRootMergeAndDeletion() {

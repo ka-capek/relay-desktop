@@ -42,10 +42,14 @@ preview installers. What CI cannot prove is listed here.
 
 ### Not covered by the implementation
 
-- **History paging** reads windows of 2,000 or 5,000 commits; each further
-  window still costs one Git walk with `--skip`.
-- **History search** returns at most 200 matches.
-- **Merge commits** are always compared against the first parent.
+- **History paging** reads windows of 2,000 (date order) or 5,000
+  (topological order) commits. Date-order paging continues from a cached
+  priority-queue cursor without `--skip` up to 100,000 visited commits;
+  topological order and deeper uncached jumps still fall back to `--skip`.
+- **History search** returns 200 matches at a time and offers a "Load more
+  results" button when truncated.
+- **Merge commits** support selecting any parent (1-based `parentIndex`,
+  defaulting to parent 1) in the commit diff header.
 - **SSH identities** cover the transport only. Relay does not create keys, add
   them to an agent, edit `~/.ssh/config`, or handle passphrases, by design.
 

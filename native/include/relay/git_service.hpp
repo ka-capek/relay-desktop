@@ -39,23 +39,32 @@ class GitService final {
                                             bool topological = true) const;
   // Commits in the same scope as readHistoryPage whose message, author name
   // or email contains `query` (case-insensitive, literal), or whose hash
-  // starts with it. Newest first, at most `limit`; `truncated` reports more.
+  // starts with it. Newest commit date first, at most `limit` (capped at
+  // historySearchMaximum); `truncated` reports more. A higher limit returns
+  // the same commits followed by further ones.
   struct SearchResult {
     QList<HistoryCommit> commits;
     bool truncated{};
   };
   [[nodiscard]] SearchResult searchHistory(const QString& repositoryPath, const QString& query,
                                            bool allBranches = false, const QString& reference = {},
-                                           int limit = 200) const;
+                                           int limit = historySearchLimit, HistorySearchField field = HistorySearchField::any) const;
+  // Changed files and diffs compare a commit with its parent number
+  // `parentIndex`, counted from 1 as in Git's <commit>^<n>. A root commit has
+  // only index 1 and compares with nothing; any other index throws.
   [[nodiscard]] CommitDetail readCommitDetail(const QString& repositoryPath,
-                                              const QString& requestedHash) const;
+                                              const QString& requestedHash,
+                                              int parentIndex = 1) const;
   [[nodiscard]] QString readCommitFileDiff(const QString& repositoryPath,
                                            const QString& requestedHash,
-                                           const QString& filePath) const;
+                                           const QString& filePath,
+                                           int parentIndex = 1) const;
   [[nodiscard]] QString getFileDiff(const QString& repositoryPath,
                                     const QString& filePath) const;
 
-  [[nodiscard]] FilePreview readFilePreview(const QString& repositoryPath, const QString& filePath, const QString& commit = {}) const;
+  // One file's diff and images in the working copy or, with `commit`, in that commit.
+  [[nodiscard]] FilePreview readFilePreview(const QString& repositoryPath, const QString& filePath, const QString& commit = {},
+                                            int parentIndex = 1) const;
 
   // coAuthors are "Name <email>" values, added as Co-authored-by trailers.
   void commitFiles(const QString& repositoryPath, const QStringList& files,

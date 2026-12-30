@@ -1,4 +1,5 @@
 #include "relay/main_window.hpp"
+#include "relay/process_runner.hpp"
 #include "test_shard.hpp"
 #include "relay/compare_dialog.hpp"
 #include "relay/conflict_resolver_dialog.hpp"
@@ -92,9 +93,15 @@ class MainWindowTest final : public QObject {
     createRepository(temporary.path());
     runGit(temporary.path(), {QStringLiteral("commit"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
                               QStringLiteral("Old work"), QStringLiteral("-m"), QStringLiteral("Mentions the zephyr bug")});
-    for (int index = 0; index < 60; ++index)
-      runGit(temporary.path(), {QStringLiteral("commit"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
-                                QStringLiteral("Filler %1").arg(index)});
+    // One Git launch, including on Windows, for more than a page of matches.
+    relay::ProcessRequest request{QStringLiteral("git"), {QStringLiteral("-C"), temporary.path(),
+                                                         QStringLiteral("fast-import"), QStringLiteral("--quiet")}};
+    for (int index = 0; index < 225; ++index) {
+      request.standardInput += "commit refs/heads/main\ncommitter Fixture <fixture@example.test> 1700000000 +0000\ndata 6\nFiller\n";
+      if (index == 0) request.standardInput += "from refs/heads/main^0\n";
+      request.standardInput += "\n";
+    }
+    static_cast<void>(relay::ProcessRunner::run(request));
     relay::RelayControllerConfig config;
     config.storeFile = temporary.filePath(QStringLiteral("profile/relay-data.json"));
     config.synchronizeAccountsOnStart = false;
@@ -122,6 +129,23 @@ class MainWindowTest final : public QObject {
     QTRY_COMPARE_WITH_TIMEOUT(model->rowCount(), 1, gitTimeoutMs);
     QCOMPARE(model->commitAt(0)->title, QStringLiteral("Old work"));
     QVERIFY(model->showingSearchResults());
+    auto* more = window.findChild<QPushButton*>(QStringLiteral("historyLoadMore"));
+    QVERIFY(more && !more->isVisible());
+    search->setText(QStringLiteral("Filler"));
+    QTRY_COMPARE_WITH_TIMEOUT(model->rowCount(), 200, gitTimeoutMs);
+    QVERIFY(more->isVisible() && more->isEnabled());
+    history->setCurrentIndex(model->index(100));
+    const auto selected = model->commitAt(100)->fullHash;
+    more->click();
+    QTRY_COMPARE_WITH_TIMEOUT(model->rowCount(), 225, gitTimeoutMs);
+    QCOMPARE(history->currentIndex().row(), 100);
+    QCOMPARE(model->commitAt(100)->fullHash, selected);
+    QVERIFY(!more->isVisible());
+    auto* field = window.findChild<QComboBox*>(QStringLiteral("historySearchField"));
+    QVERIFY(field);
+    field->setCurrentIndex(field->findData(static_cast<int>(relay::HistorySearchField::author)));
+    QTRY_COMPARE_WITH_TIMEOUT(model->rowCount(), 0, gitTimeoutMs);
+    QVERIFY(!more->isVisible());
     search->clear();
     QTRY_VERIFY_WITH_TIMEOUT(!model->showingSearchResults() && model->rowCount() == 50, gitTimeoutMs);
   }
@@ -806,6 +830,26 @@ class MainWindowTest final : public QObject {
       for (const int parent : graph->parents) crossesLanes = crossesLanes || parent != graph->lane;
     }
     QVERIFY(crossesLanes);
+    auto* parent = window.findChild<QComboBox*>(QStringLiteral("commitParent"));
+    QVERIFY(parent && !parent->isVisible());
+    const auto merges = model->match(model->index(0), relay::HistoryCommitListModel::titleRole,
+                                     QStringLiteral("Merge feature"), 1, Qt::MatchExactly);
+    QCOMPARE(merges.size(), 1);
+    QSignalSpy details(&controller, &relay::RelayController::commitDetailReady);
+    history->setCurrentIndex(merges.first());
+    QTRY_VERIFY_WITH_TIMEOUT(parent->isVisible(), gitTimeoutMs);
+    QCOMPARE(parent->count(), 2);
+    QCOMPARE(parent->currentIndex(), 0);
+    details.clear();
+    parent->setCurrentIndex(1);
+    QVERIFY(details.wait(gitTimeoutMs));
+    QCOMPARE(details.last().at(1).value<relay::CommitDetail>().parentIndex, 2);
+    history->setCurrentIndex(model->index(0));
+    QVERIFY(details.wait(gitTimeoutMs));
+    QVERIFY(!parent->isVisible());
+    history->setCurrentIndex(merges.first());
+    QTRY_VERIFY_WITH_TIMEOUT(parent->isVisible(), gitTimeoutMs);
+    QCOMPARE(parent->currentIndex(), 0);
     QVERIFY(!history->grab().isNull());
     if (const auto output = qEnvironmentVariable("RELAY_SCREENSHOT_DIR"); !output.isEmpty()) {
       QDir().mkpath(output);

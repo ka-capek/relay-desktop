@@ -1,10 +1,13 @@
 #include "relay/list_models.hpp"
 
+#include <QPersistentModelIndex>
 #include <QSignalSpy>
 #include <QMimeData>
 #include <QTest>
 
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace {
 
@@ -362,6 +365,67 @@ class ListModelsTest final : public QObject {
     QCOMPARE(model.anchor(), QStringLiteral("head-hash"));
     QVERIFY(model.endOfHistory());
     QVERIFY(model.index(0).data(Qt::AccessibleTextRole).toString().contains(QStringLiteral("Alice")));
+  }
+
+  void searchResultsGrowInPlaceAndReplaceOtherResults() {
+    using Model = relay::HistoryCommitListModel;
+    QList<relay::HistoryCommit> commits;
+    for (const auto& name : {QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c"), QStringLiteral("d"), QStringLiteral("e")}) {
+      auto item = commit(name.repeated(16), QStringLiteral("Title"), QStringLiteral("Alice"), QStringLiteral("alice@example.com"),
+                         date(QStringLiteral("2026-08-26T12:00:00Z")));
+      item.parents = {QString(16, u'0')};
+      commits.append(item);
+    }
+    Model model;
+    model.setGraphEnabled(true);
+    model.setSearchMode(Model::SearchMode::filter);
+    model.resetHistory(commits.first(1), QStringLiteral("anchor"), true);
+    // Only Git sees the message bodies this could match.
+    model.setSearch(QStringLiteral("zephyr"));
+    QCOMPARE(model.rowCount(), 0);
+    QSignalSpy reset{&model, &QAbstractItemModel::modelReset};
+    QSignalSpy inserted{&model, &QAbstractItemModel::rowsInserted};
+    model.showSearchResults(commits.mid(1, 2), true);
+    QVERIFY(model.showingSearchResults());
+    QVERIFY(!model.endOfHistory());
+    QCOMPARE(model.rowCount(), 2);
+    QCOMPARE(reset.size(), 1);
+
+    // A higher limit adds rows below the ones already shown.
+    const QPersistentModelIndex selected{model.index(1)};
+    model.showSearchResults(commits.mid(1, 4), true);
+    QCOMPARE(reset.size(), 1);
+    QCOMPARE(inserted.size(), 1);
+    QCOMPARE(inserted.constFirst().at(1).toInt(), 2);
+    QCOMPARE(inserted.constFirst().at(2).toInt(), 3);
+    QCOMPARE(model.rowCount(), 4);
+    QCOMPARE(model.matchingRows(), QList<int>({0, 1, 2, 3}));
+    QVERIFY(selected.isValid());
+    QCOMPARE(model.commitAt(selected.row())->fullHash, commits.at(2).fullHash);
+    QVERIFY(!model.endOfHistory());
+
+    // The same matches can turn out to be all of them.
+    model.showSearchResults(commits.mid(1, 4), false);
+    QCOMPARE(reset.size(), 1);
+    QCOMPARE(inserted.size(), 1);
+    QVERIFY(model.endOfHistory());
+
+    // Fewer or other results are a new list.
+    model.showSearchResults(commits.mid(1, 2), true);
+    QCOMPARE(reset.size(), 2);
+    QCOMPARE(model.rowCount(), 2);
+    model.showSearchResults(commits.mid(2, 3), false);
+    QCOMPARE(reset.size(), 3);
+    QCOMPARE(model.rowCount(), 3);
+    QCOMPARE(model.commitAt(0)->fullHash, commits.at(2).fullHash);
+
+    // The graph belongs to the pages, which end the results.
+    model.setSearch({});
+    QVERIFY(model.graphRowAt(0) == nullptr);
+    model.resetHistory(commits, QStringLiteral("anchor"), true);
+    QVERIFY(!model.showingSearchResults());
+    QCOMPARE(model.rowCount(), 5);
+    QVERIFY(model.graphRowAt(4) != nullptr);
   }
 
   void commitFilesExposeBinaryAndDeltaRolesWithoutChecks() {

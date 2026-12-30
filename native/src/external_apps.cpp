@@ -15,6 +15,7 @@ struct KnownEditor {
   QStringList locations;  // macOS bundle names, Windows paths with %VAR%, or Linux command names
 };
 
+#ifdef Q_OS_WIN
 QString expanded(QString path) {
   for (const auto& variable : {QStringLiteral("LOCALAPPDATA"), QStringLiteral("ProgramFiles"), QStringLiteral("ProgramFiles(x86)")}) {
     const auto token = u'%' + variable + u'%';
@@ -25,6 +26,7 @@ QString expanded(QString path) {
   }
   return QDir::cleanPath(QDir::fromNativeSeparators(path));
 }
+#endif
 
 QList<KnownEditor> knownEditors() {
 #if defined(Q_OS_MACOS)

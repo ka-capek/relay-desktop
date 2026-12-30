@@ -603,6 +603,11 @@ QHash<int, QByteArray> HistoryCommitListModel::roleNames() const {
 
 void HistoryCommitListModel::resetHistory(QList<HistoryCommit> commits, QString anchor,
                                           bool endOfHistory) {
+  replaceCommits(std::move(commits), std::move(anchor), endOfHistory, false);
+}
+
+void HistoryCommitListModel::replaceCommits(QList<HistoryCommit> commits, QString anchor,
+                                            const bool endOfHistory, const bool searchResults) {
   beginResetModel();
   commits_.clear();
   graphRows_.clear();
@@ -611,7 +616,7 @@ void HistoryCommitListModel::resetHistory(QList<HistoryCommit> commits, QString 
   maxGraphWidth_ = 0;
   visibleIndices_.clear();
   hashes_.clear();
-  searchResults_ = false;
+  searchResults_ = searchResults;
   anchor_ = std::move(anchor);
   endOfHistory_ = endOfHistory;
   hashes_.reserve(commits.size());
@@ -729,12 +734,16 @@ QList<int> HistoryCommitListModel::matchingRows() const {
   return rows;
 }
 
-void HistoryCommitListModel::showSearchResults(QList<HistoryCommit> commits) {
-  resetHistory(std::move(commits), {}, true);
-  beginResetModel();
-  searchResults_ = true;
-  rebuildVisible();
-  endResetModel();
+void HistoryCommitListModel::showSearchResults(QList<HistoryCommit> commits, const bool truncated) {
+  const bool extends = searchResults_ && commits.size() >= commits_.size() &&
+      std::equal(commits_.cbegin(), commits_.cend(), commits.cbegin(),
+                 [](const HistoryCommit& shown, const HistoryCommit& result) { return shown.fullHash == result.fullHash; });
+  if (!extends) {
+    replaceCommits(std::move(commits), {}, !truncated, true);
+    return;
+  }
+  endOfHistory_ = !truncated;
+  static_cast<void>(appendCommits(commits.sliced(commits_.size())));
 }
 
 bool HistoryCommitListModel::showingSearchResults() const noexcept { return searchResults_; }
@@ -757,7 +766,9 @@ const HistoryGraphRow* HistoryCommitListModel::graphRowAt(int row) const {
 }
 
 void HistoryCommitListModel::appendGraph(const HistoryCommit& commit) {
-  if (!graphEnabled_) return;
+  // Search results are not connected and show no graph; every one of them
+  // would leave another open lane.
+  if (!graphEnabled_ || searchResults_) return;
   const auto before = graphLanes_;
   const auto availableColor = [this] {
     QSet<int> used;

@@ -42,6 +42,7 @@
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QCloseEvent>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -889,6 +890,13 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
   historyList_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   historyList_->setAccessibleName(tr("Commit history"));
   leftLayout->addWidget(historyList_, 1);
+  historyLoadMore_ = new QPushButton(tr("Load more results"), left);
+  historyLoadMore_->setObjectName(QStringLiteral("historyLoadMore"));
+  historyLoadMore_->setVisible(false);
+  auto* moreRow = new QHBoxLayout;
+  moreRow->setContentsMargins(6, 5, 6, 5);
+  moreRow->addWidget(historyLoadMore_);
+  leftLayout->addLayout(moreRow);
 
   auto* right = new QSplitter(Qt::Vertical, splitter);
   right->setObjectName(QStringLiteral("historyDetailSplitter"));
@@ -929,6 +937,17 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
   historyBodyArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   historyBodyArea_->setMaximumHeight(72);
   historyBodyArea_->setVisible(false);
+  // Merges only: the parent the files below are compared with. It keeps its
+  // place while hidden, so the file list starts at one height for all commits.
+  commitParent_ = new QComboBox(details);
+  commitParent_->setObjectName(QStringLiteral("commitParent"));
+  commitParent_->setAccessibleName(tr("Compare merge with"));
+  commitParent_->setToolTip(tr("Show what this merge changed compared with the selected parent."));
+  commitParent_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+  auto parentPolicy = commitParent_->sizePolicy();
+  parentPolicy.setRetainSizeWhenHidden(true);
+  commitParent_->setSizePolicy(parentPolicy);
+  commitParent_->setVisible(false);
   commitFileModel_ = new CommitFileListModel(this);
   commitFileList_ = new QListView(right);
   commitFileList_->setObjectName(QStringLiteral("commitFileList"));
@@ -939,7 +958,10 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
   rightLayout->addLayout(headingRow);
   rightLayout->addWidget(historyMetadata_);
   rightLayout->addWidget(historyBodyArea_);
-  rightLayout->addWidget(sectionLabel(tr("Changed files"), right));
+  auto* filesRow = new QHBoxLayout;
+  filesRow->addWidget(sectionLabel(tr("Changed files"), details), 1);
+  filesRow->addWidget(commitParent_);
+  rightLayout->addLayout(filesRow);
   rightLayout->addWidget(commitFileList_);
   right->addWidget(details);
   right->addWidget(historyDiff_);
@@ -952,13 +974,21 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
   splitter->setStretchFactor(1, 1);
 
   connect(historyModel_, &QAbstractItemModel::modelAboutToBeReset, this, &MainWindow::clearCommitDetail);
+  connect(historySearch_, &QLineEdit::textChanged, controller_, &RelayController::cancelHistorySearch);
   connect(historySearch_, &QLineEdit::textChanged, historyModel_, &HistoryCommitListModel::setSearch);
   connect(historySearchField_, &QComboBox::currentIndexChanged, this, [this] {
-    historyModel_->setSearchField(static_cast<HistoryCommitListModel::SearchField>(historySearchField_->currentData().toInt()));
-    if (historyModel_->searchMode() == HistoryCommitListModel::SearchMode::filter) historySearchTimer_->start();
+    controller_->cancelHistorySearch();
+    historyResultsQuery_.clear();
+    historyModel_->setSearchField(static_cast<HistorySearchField>(historySearchField_->currentData().toInt()));
+    if (historyModel_->searchMode() != HistoryCommitListModel::SearchMode::filter) return;
+    if (historyModel_->searchField() == HistorySearchField::branch && historyModel_->showingSearchResults())
+      reloadHistory();
+    else
+      historySearchTimer_->start();
   });
   connect(historyHighlight_, &QToolButton::toggled, this, [this](const bool highlight) {
     // Leaving whole-history results returns to the normal pages first.
+    if (highlight) controller_->cancelHistorySearch();
     if (highlight && historyModel_->showingSearchResults()) reloadHistory();
     historyModel_->setSearchMode(highlight ? HistoryCommitListModel::SearchMode::highlight
                                            : HistoryCommitListModel::SearchMode::filter);
@@ -997,7 +1027,21 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
     if (historyModel_->searchMode() != HistoryCommitListModel::SearchMode::filter ||
         historyModel_->searchField() == HistoryCommitListModel::SearchField::branch) return;
     if (historyModel_->endOfHistory() && !historyModel_->showingSearchResults()) return;
-    controller_->searchHistory(query, reference);
+    // A pending page must finish before the results can replace it.
+    if (busyOperations_.contains(QStringLiteral("history"))) {
+      historySearchTimer_->start();
+      return;
+    }
+    controller_->searchHistory(query, reference, historySearchLimit, historyModel_->searchField());
+  });
+  connect(historyLoadMore_, &QPushButton::clicked, this, [this] {
+    // Every search walks the history again, so each one doubles the results.
+    const auto shown = static_cast<int>(historyModel_->commits().size());
+    // The button is disabled until the results arrive and would hand the
+    // focus to whatever comes next.
+    historyList_->setFocus();
+    controller_->searchHistory(historyResultsQuery_, historyBranch_->currentData().toString(),
+                               std::min(2 * shown, historySearchMaximum), historyModel_->searchField());
   });
   connect(historyList_->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex& index) {
     updateHistoryMatches();
@@ -1010,11 +1054,15 @@ QWidget* MainWindow::buildHistoryPage(QWidget* parent) {
   connect(commitFileList_->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex& index) {
     const auto hash = currentCommitHash();
     if (const auto* file = commitFileModel_->fileAt(index.row()); file && !hash.isEmpty()) {
-      const auto key = hash + u':' + file->path;
+      const auto parentIndex = commitDetail_->parentIndex;
+      const auto key = QStringLiteral("%1:%2:%3").arg(hash).arg(parentIndex).arg(file->path);
       if (commitPreviewKey_ != key) historyDiff_->clearDiff();
       commitPreviewKey_ = key;
-      controller_->requestCommitFileDiff(hash, file->path);
+      controller_->requestCommitFileDiff(hash, file->path, parentIndex);
     }
+  });
+  connect(commitParent_, &QComboBox::currentIndexChanged, this, [this](const int index) {
+    if (commitDetail_ && index >= 0) controller_->requestCommitDetail(commitDetail_->fullHash, index + 1);
   });
   connect(copyHashButton_, &QPushButton::clicked, this, [this] {
     if (!commitDetail_) return;
@@ -1219,16 +1267,23 @@ void MainWindow::connectController() {
                 historyModel_->searchMode() != HistoryCommitListModel::SearchMode::filter ||
                 query != historySearch_->text().trimmed())
               return;
-            historyModel_->showSearchResults(commits);
-            clearCommitDetail();
-            if (truncated) showNotice(tr("Showing the newest %1 matching commits.").arg(commits.size()));
+            historyResultsQuery_ = query;
+            historyModel_->showSearchResults(commits, truncated);
+            updateHistoryMatches();
+            if (truncated && commits.size() >= historySearchMaximum)
+              showNotice(tr("Showing the newest %1 matching commits.").arg(commits.size()));
           });
   connect(controller_, &RelayController::commitDetailReady, this,
           [this](const QString& repositoryPath, const CommitDetail& detail) {
             if (!repository_ || repository_->path != repositoryPath) return;
             const auto* selectedCommit = historyModel_->commitAt(historyList_->currentIndex().row());
             if (!selectedCommit || selectedCommit->fullHash != detail.fullHash) return;
+            // Another parent of the same commit keeps the selected file.
+            const auto* selectedFile = commitDetail_ && commitDetail_->fullHash == detail.fullHash
+                ? commitFileModel_->fileAt(commitFileList_->currentIndex().row()) : nullptr;
+            const auto selectedPath = selectedFile ? selectedFile->path : QString{};
             commitDetail_ = detail;
+            updateCommitParents();
             historyTitle_->setText(detail.title);
             historyMetadata_->setText(tr("%1 <%2> · committed by %3 <%4> · %5")
                 .arg(detail.author, detail.authorEmail, detail.committer, detail.committerEmail,
@@ -1241,7 +1296,10 @@ void MainWindow::connectController() {
             copyHashButton_->setEnabled(true);
             openGitHubButton_->setEnabled(!githubCommitUrl(repository_->remote, detail.fullHash).isEmpty());
             historyDiff_->clearDiff();
-            if (!detail.files.isEmpty()) commitFileList_->setCurrentIndex(commitFileModel_->index(0));
+            int row = 0;
+            for (int index = 0; index < commitFileModel_->rowCount(); ++index)
+              if (commitFileModel_->fileAt(index)->path == selectedPath) { row = index; break; }
+            if (!detail.files.isEmpty()) commitFileList_->setCurrentIndex(commitFileModel_->index(row));
           });
   connect(controller_, &RelayController::commitFilePreviewReady, this,
           [this](const QString& repositoryPath, const QString& hash, const QString& path, const FilePreview& preview) {
@@ -1331,6 +1389,9 @@ void MainWindow::connectController() {
     if (busy) ++busyOperations_[operation];
     else if (busyOperations_.value(operation) <= 1) busyOperations_.remove(operation);
     else --busyOperations_[operation];
+    if (operation == QStringLiteral("history-search")) updateHistoryLoadMore();
+    // A parent that could not be loaded is not the one being shown.
+    if (operation == QStringLiteral("commit-detail") && !busyOperations_.contains(operation)) updateCommitParents();
     if (forcePushOfferReady_ && busyOperations_.isEmpty()) {
       const auto offerPath = std::exchange(forcePushOfferPath_, QString{});
       forcePushOfferReady_ = false;
@@ -1616,6 +1677,7 @@ void MainWindow::rebuildAccountMenu() {
 
 void MainWindow::clearCommitDetail() {
   commitDetail_.reset();
+  updateCommitParents();
   historyTitle_->setText(tr("Select a commit"));
   historyMetadata_->clear();
   historyBody_->clear();
@@ -1624,6 +1686,16 @@ void MainWindow::clearCommitDetail() {
   historyDiff_->clearDiff();
   copyHashButton_->setEnabled(false);
   openGitHubButton_->setEnabled(false);
+}
+
+void MainWindow::updateCommitParents() {
+  const auto parents = commitDetail_ && commitDetail_->parents.size() > 1 ? commitDetail_->parents : QStringList{};
+  const QSignalBlocker blocker(commitParent_);
+  commitParent_->clear();
+  for (qsizetype index = 0; index < parents.size(); ++index)
+    commitParent_->addItem(tr("Parent %1 (%2)").arg(index + 1).arg(parents.at(index).left(7)));
+  if (!parents.isEmpty()) commitParent_->setCurrentIndex(commitDetail_->parentIndex - 1);
+  commitParent_->setVisible(!parents.isEmpty());
 }
 
 void MainWindow::updateSyncAction() {
@@ -1833,7 +1905,16 @@ void MainWindow::showSshProfilesDialog() {
   if (dialog.exec() == QDialog::Accepted) controller_->saveSshProfile(dialog.profile());
 }
 
+void MainWindow::updateHistoryLoadMore() {
+  // A changed query leaves the previous results in place until Git answers.
+  historyLoadMore_->setVisible(historyModel_->showingSearchResults() && !historyModel_->endOfHistory() &&
+                               historyModel_->commits().size() < historySearchMaximum &&
+                               historyResultsQuery_ == historyModel_->search());
+  historyLoadMore_->setEnabled(!busyOperations_.contains(QStringLiteral("history-search")));
+}
+
 void MainWindow::updateHistoryMatches() {
+  updateHistoryLoadMore();
   if (historySearch_->text().trimmed().isEmpty()) { historyMatches_->clear(); return; }
   const auto rows = historyModel_->matchingRows();
   const auto current = historyList_->currentIndex().row();
@@ -1911,7 +1992,7 @@ void MainWindow::updateHistoryBranchActions() {
 
 void MainWindow::requestNextHistoryPage() {
   if (!repository_ || historyModel_->endOfHistory() || historyModel_->showingSearchResults() ||
-      busyOperations_.contains(QStringLiteral("history"))) return;
+      busyOperations_.contains(QStringLiteral("history")) || busyOperations_.contains(QStringLiteral("history-search"))) return;
   controller_->requestHistory(static_cast<int>(historyModel_->commits().size()), 50,
                               historyModel_->anchor(), historyBranch_->currentData().toString());
 }
@@ -2030,7 +2111,7 @@ void MainWindow::confirmDeleteOriginBranch() {
       ? choices.indexOf(browsed.mid(20)) : -1;
   bool accepted = false;
   const auto branch = QInputDialog::getItem(this, tr("Delete branch on origin"), tr("Branch on origin"),
-                                            choices, qMax(0, preferred), false, &accepted);
+                                            choices, static_cast<int>(qMax(0, preferred)), false, &accepted);
   if (!accepted || !repository_) return;
   const auto expected = originTrackingTip(*repository_, branch);
   if (expected.isEmpty()) return;

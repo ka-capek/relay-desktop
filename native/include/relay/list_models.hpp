@@ -153,7 +153,7 @@ class HistoryCommitListModel final : public QAbstractListModel {
   static constexpr int matchHighlight = 1;
   static constexpr int dimmedHighlight = 2;
   // What a search looks at.
-  enum class SearchField { any, message, author, branch, hash };
+  using SearchField = HistorySearchField;
   // Highlight keeps every commit (and the graph) and dims non-matches;
   // filter shows only matches.
   enum class SearchMode { highlight, filter };
@@ -182,8 +182,10 @@ class HistoryCommitListModel final : public QAbstractListModel {
   [[nodiscard]] bool matches(const HistoryCommit& commit) const;
   // Shows whole-history search results in place of the loaded pages until
   // the next resetHistory(). Results are shown unfiltered: Git matched them,
-  // including on message bodies the model does not hold.
-  void showSearchResults(QList<HistoryCommit> commits);
+  // including on message bodies the model does not hold. Results that start
+  // with the ones already shown are added as rows, which keeps the selection
+  // and scroll position. endOfHistory() is false while more were cut off.
+  void showSearchResults(QList<HistoryCommit> commits, bool truncated = false);
   [[nodiscard]] bool showingSearchResults() const noexcept;
   void setGraphEnabled(bool enabled);
   [[nodiscard]] const HistoryGraphRow* graphRowAt(int row) const;
@@ -202,6 +204,7 @@ class HistoryCommitListModel final : public QAbstractListModel {
   [[nodiscard]] QString dayLabel(const HistoryCommit& commit) const;
   void rebuildVisible();
   void appendGraph(const HistoryCommit& commit);
+  void replaceCommits(QList<HistoryCommit> commits, QString anchor, bool endOfHistory, bool searchResults);
 
   bool graphEnabled_{};
   bool searchResults_{};

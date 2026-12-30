@@ -1,5 +1,86 @@
 #!/bin/bash
 # Local source installer for Linux x86_64. Never runs sudo.
+
+# The dynamic loader, C/C++ runtimes, graphics stack and desktop services
+# must come from the host, even if they appear in the SDK's lib directory.
+is_qt_library() {
+  case "$1" in
+    */*|ld-linux*|libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libresolv.so*|\
+    libstdc++.so*|libgcc_s.so*|libGL*.so*|libOpenGL.so*|libEGL.so*|libdrm.so*|libwayland-*.so*|\
+    libX11*.so*|libxcb*.so*|libdbus-1.so*|libsecret-1.so*|libglib-2.0.so*|\
+    libgio-2.0.so*|libgobject-2.0.so*|libgthread-2.0.so*) return 1 ;;
+    libQt6*.so*|libicu*.so*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Official Qt libraries find each other beside themselves and plugins look
+# in ../../lib. Preserve the soname from ldd when dereferencing SDK symlinks.
+qt_libraries() {
+  local qt_lib_root library target
+  qt_lib_root="$(realpath "$qt_dir/lib")/" || return 1
+  # A symlinked lib directory must not turn system ICU into bundled ICU.
+  case "$qt_lib_root" in
+    /lib/|/lib64/|/usr/lib/|/usr/lib64/|/lib/x86_64-linux-gnu/|/usr/lib/x86_64-linux-gnu/)
+      printf 'The Qt SDK points to a system library directory: %s\n' "$qt_lib_root" >&2
+      return 1 ;;
+  esac
+  LD_LIBRARY_PATH="${qt_lib_root%/}" ldd "$@" 2>/dev/null |
+    RELAY_QT_LIB_ROOT="$qt_lib_root" awk '
+      BEGIN {
+        root = ENVIRON["RELAY_QT_LIB_ROOT"]
+        if (root == "") exit 1
+      }
+      {
+        arrow = index($0, " => ")
+        if (arrow == 0) next
+        rest = substr($0, arrow + 4)
+        sub(/ \(0x[0-9a-fA-F]+\)$/, "", rest)
+        if (index(rest, root) == 1) print rest
+      }
+    ' | sort -u |
+    while IFS= read -r library; do
+      is_qt_library "${library#"$qt_lib_root"}" || continue
+      target=$(realpath "$library") || return 1
+      [[ "$target" == "$qt_lib_root"* ]] || continue
+      is_qt_library "${target##*/}" || continue
+      printf '%s\n' "$library"
+    done
+}
+
+# Read the complete find or tar listing so a failed producer also fails CI.
+verify_qt_libraries() {
+  local lib_dir=$1 path name core=0 failed=0
+  while IFS= read -r path; do
+    [[ "$path" == "$lib_dir/"?* ]] || continue
+    name=${path#"$lib_dir/"}
+    if [ "$name" = libQt6Core.so.6 ]; then
+      core=1
+    elif ! is_qt_library "$name"; then
+      printf 'Unexpected library in Relay package: %s\n' "$path" >&2
+      failed=1
+    fi
+  done
+  if [ "$core" -eq 0 ]; then
+    printf 'Missing %s/libQt6Core.so.6 in Relay package.\n' "$lib_dir" >&2
+    failed=1
+  fi
+  return "$failed"
+}
+
+verify_staged_libraries() {
+  local lib_dir=$1 unexpected
+  # cp -L must leave real files, including a usable Qt Core soname.
+  unexpected=$(find "$lib_dir" -mindepth 1 ! -type f -print) || return 1
+  if [ -n "$unexpected" ]; then
+    printf 'Expected only regular files in %s, found %s\n' "$lib_dir" "$unexpected" >&2
+    return 1
+  fi
+  find "$lib_dir" -type f -print | verify_qt_libraries "$lib_dir"
+}
+
+# Tests and archive validation source just the library checks.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 set -euo pipefail
 
 usage() {
@@ -27,7 +108,9 @@ installation is kept as a dated backup.
 
 The script never uses sudo: missing system packages are listed with the
 command that installs them. Git stays a system dependency; Qt and the GitHub
-CLI are copied into the application folder. This is a local, unsigned build.
+CLI are copied into the application folder. Graphics libraries stay on the
+host (Debian/Ubuntu libgl1, libopengl0 and libegl1, plus libxcb-cursor0 for
+X11). This is a local, unsigned build.
 HELP
 }
 fail() { printf '\nError: %s\n' "$*" >&2; exit 1; }
@@ -67,6 +150,12 @@ fi
 if [ -n "$runtimes" ]; then
   runtimes=$(cd "$runtimes" 2>/dev/null && pwd -P) || fail '--runtimes must be an existing directory.'
 fi
+if [ -n "$qt_dir" ]; then
+  qt_dir=$(CDPATH= cd -P -- "$qt_dir" 2>/dev/null && realpath .) || fail '--qt-dir must be an existing directory.'
+  if [[ "$qt_dir" -ef / || "$qt_dir" -ef /usr ]]; then
+    fail '--qt-dir needs a standalone Qt 6.11.1 gcc_64 SDK. Omit it to download one.'
+  fi
+fi
 
 # System packages are the user's to install; say exactly what is missing.
 missing=''
@@ -95,7 +184,7 @@ fi
 if [ -n "$missing" ]; then
   printf '\nMissing:%s\n\nInstall the build dependencies, then run this script again:\n' "$missing" >&2
   cat >&2 <<'HELP'
-  Debian/Ubuntu: sudo apt install clang-20 g++ git python3-venv pkg-config libsecret-1-dev libgl-dev libxkbcommon-dev libxcb-cursor0
+  Debian/Ubuntu: sudo apt install clang-20 g++ git python3-venv pkg-config libsecret-1-dev libgl-dev libopengl0 libegl1 libxkbcommon-dev libxcb-cursor0
   Fedora:        sudo dnf install clang gcc-c++ git python3 pkgconf-pkg-config libsecret-devel mesa-libGL-devel libxkbcommon-devel xcb-util-cursor
   Arch:          sudo pacman -S clang gcc git python pkgconf libsecret libglvnd libxkbcommon xcb-util-cursor
 HELP
@@ -134,8 +223,8 @@ if [ -z "$qt_dir" ]; then
     [ ! -e "$cache/Qt/6.11.1" ] || fail "The cached Qt SDK is incomplete. Move $cache/Qt/6.11.1 aside and retry."
     mv "$work/qt/6.11.1" "$cache/Qt/"
   fi
+  qt_dir=$(cd "$qt_dir" && pwd -P)
 fi
-qt_dir=$(cd "$qt_dir" && pwd -P)
 [ -f "$qt_dir/lib/libQt6Core.so.6" ] && [ -d "$qt_dir/plugins/platforms" ] || fail 'The Qt SDK must be a Qt 6.11.1 gcc_64 installation.'
 if [ -z "$source_dir" ]; then
   info 'Downloading Relay source (main).'
@@ -175,29 +264,14 @@ for group in platforms platformthemes platforminputcontexts imageformats iconeng
   [ ! -d "$qt_dir/plugins/$group" ] || cp -a "$qt_dir/plugins/$group" "$app/plugins/"
 done
 find "$app/plugins" -name '*.debug' -delete
-# Official Qt libraries look for each other beside themselves and plugins
-# look in ../../lib, so the Qt libraries they resolve to go into lib/ as is.
-qt_libraries() {
-  RELAY_QT_LIB_ROOT="$qt_dir/lib/" LD_LIBRARY_PATH="$qt_dir/lib" ldd "$@" 2>/dev/null |
-    awk '
-      BEGIN { root = ENVIRON["RELAY_QT_LIB_ROOT"] }
-      {
-        arrow = index($0, " => ")
-        if (arrow == 0) next
-        rest = substr($0, arrow + 4)
-        sub(/ \(0x[0-9a-fA-F]+\)$/, "", rest)
-        if (index(rest, root) == 1) print rest
-      }
-    ' | sort -u
-}
-{
-  qt_libraries "$app/Relay"
-  find "$app/plugins" -name '*.so' -print0 | while IFS= read -r -d '' plugin; do qt_libraries "$plugin"; done
-} | sort -u > "$work/qt-libraries.txt"
+find "$app/plugins" -name '*.so' -print0 > "$work/qt-plugins"
+mapfile -d '' -t plugins < "$work/qt-plugins"
+qt_libraries "$app/Relay" "${plugins[@]}" > "$work/qt-libraries.txt"
 [ -s "$work/qt-libraries.txt" ] || fail 'No Qt libraries were found to deploy.'
 while IFS= read -r library; do
   cp -L "$library" "$app/lib/"
 done < "$work/qt-libraries.txt"
+verify_staged_libraries "$app/lib"
 printf '[Paths]\nPrefix = .\n' > "$app/qt.conf"
 
 mkdir -p "$app/resources/gh" "$app/licenses"
@@ -219,15 +293,16 @@ printf '{\n  "product": "dev.relay.native",\n  "platform": "linux-x64",\n  "vers
 # The staged application must stand on its own: no library from the SDK or
 # the build tree, and none missing.
 resolved=$(env -u LD_LIBRARY_PATH ldd "$app/Relay")
-if printf '%s\n' "$resolved" | grep -q 'not found'; then
+if grep -q 'not found' <<< "$resolved"; then
   printf '%s\n' "$resolved" >&2
   fail 'The staged application has unresolved libraries.'
 fi
-if printf '%s\n' "$resolved" | grep -qF -e "$qt_dir" -e "$work/build"; then
+if grep -qF -e "$qt_dir/" -e "$work/build/" <<< "$resolved"; then
   printf '%s\n' "$resolved" >&2
   fail 'The staged application still loads libraries from the Qt SDK or the build tree.'
 fi
-if find "$app/plugins" -name '*.so' -exec env -u LD_LIBRARY_PATH ldd {} + 2>/dev/null | grep -E 'libQt6[^ ]* => not found'; then
+resolved=$(env -u LD_LIBRARY_PATH ldd "${plugins[@]}" 2>/dev/null)
+if grep -E 'libQt6[^ ]* => not found' <<< "$resolved"; then
   fail 'A deployed Qt plugin cannot find its Qt libraries.'
 fi
 "$app/resources/gh/gh" --version >/dev/null || fail 'The bundled GitHub CLI does not run.'
