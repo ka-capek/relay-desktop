@@ -69,6 +69,7 @@ class MainWindow final : public QMainWindow {
   void rebuildAccountMenu();
   void updateSyncAction();
   void clearCommitDetail();
+  void updateCommitParents();
   void updateCommitAction();
   void openRepositoryDialog();
   void scanFolderDialog();
@@ -126,11 +127,13 @@ class MainWindow final : public QMainWindow {
   QWidget* sidebarHeading_{};
   QToolButton* historyPreviousMatch_{};
   QToolButton* historyNextMatch_{};
+  QPushButton* historyLoadMore_{};
   QWidget* historyDetails_{};
   bool focusRestoreMaximized_{};
   // Moves the history selection to the next (+1) or previous (-1) match.
   void stepHistoryMatch(int direction);
   void updateHistoryMatches();
+  void updateHistoryLoadMore();
   void setHistoryFocus(bool focused);
   QComboBox* historyBranch_{};
   QPushButton* checkoutHistoryBranch_{};
@@ -142,6 +145,7 @@ class MainWindow final : public QMainWindow {
   QScrollArea* historyBodyArea_{};
   QPushButton* copyHashButton_{};
   QPushButton* openGitHubButton_{};
+  QComboBox* commitParent_{};
   QLabel* statusIdentity_{};
   QPushButton* repositorySettingsButton_{};
 
@@ -174,6 +178,7 @@ class MainWindow final : public QMainWindow {
   QHash<QString, int> busyOperations_;
   QString workingPreviewPath_;
   QString commitPreviewKey_;
+  QString historyResultsQuery_;  // what the shown search results were found for
   QString lastOpenedDeviceCode_;
   QString newlyConnectedAccountId_;
   struct CommitDraft {

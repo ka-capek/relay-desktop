@@ -127,6 +127,12 @@ struct HistoryPage {
   bool endOfHistory{};
 };
 
+enum class HistorySearchField { any, message, author, branch, hash };
+
+// Matches a history search returns at first, and the most it can be expanded to.
+inline constexpr int historySearchLimit = 200;
+inline constexpr int historySearchMaximum = 5000;
+
 struct CommitDetail {
   QString fullHash;
   QString hash;
@@ -147,6 +153,8 @@ struct CommitDetail {
   qsizetype removed{};
   // The commit carries a GPG, SSH or X.509 signature. Not verified.
   bool isSigned{};
+  // The parent that files, added and removed compare with, counted from 1.
+  int parentIndex{1};
 };
 
 // Two branches compared the way a pull request compares them: commits only

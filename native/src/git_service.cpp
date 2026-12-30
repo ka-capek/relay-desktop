@@ -10,10 +10,12 @@
 #include <QBuffer>
 #include <QImageReader>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <algorithm>
-#include <mutex>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <utility>
 
 namespace relay {
@@ -189,6 +191,37 @@ QStringList splitRefs(const QString& value) {
   return refs;
 }
 
+// With -z, tformat terminates every record with NUL. Use NUL between
+// fields as well, so control characters in a subject cannot forge a parent
+// or an extra commit for a later walk.
+const auto historyFormat = QStringLiteral("--pretty=tformat:%H%x00%h%x00%P%x00%s%x00%an%x00%ae%x00%aI%x00%D%x00%ct");
+
+void readHistoryRecords(const QString& text, auto consume) {
+  constexpr qsizetype width = 9;
+  const auto fields = text.split(QChar::Null);
+  if (!fields.constLast().isEmpty() || (fields.size() - 1) % width != 0)
+    throw ProcessError(QStringLiteral("Git returned an incomplete history record."));
+  for (qsizetype i = 0; i + width < fields.size(); i += width) {
+    HistoryCommit commit;
+    commit.fullHash = fields.at(i);
+    commit.hash = fields.at(i + 1);
+    commit.parents = fields.at(i + 2).split(u' ', Qt::SkipEmptyParts);
+    commit.title = fields.at(i + 3);
+    commit.author = fields.at(i + 4);
+    commit.email = fields.at(i + 5);
+    commit.date = gitDate(fields.at(i + 6));
+    commit.refs = splitRefs(fields.at(i + 7));
+    consume(std::move(commit), fields.at(i + 8).toLongLong());
+  }
+}
+
+// The parent a commit is compared with, or nothing for a root commit.
+QString comparedParent(const QStringList& parents, const int parentIndex) {
+  if (parentIndex < 1 || parentIndex > std::max<qsizetype>(parents.size(), 1))
+    throw ProcessError(QStringLiteral("This commit has no parent %1.").arg(parentIndex));
+  return parents.isEmpty() ? QString{} : parents.at(parentIndex - 1);
+}
+
 QProcessEnvironment sshEnvironment(const QString& sshCommand, const QString& remote) {
   QProcessEnvironment environment;
   if (!sshCommand.isEmpty() && GitService::isSshRemote(remote)) {
@@ -231,18 +264,64 @@ QString defaultResourcesPath() {
 // 5,000. Reading a large window once and paging from memory keeps scrolling
 // to one such walk per window instead of one per page.
 struct HistoryCache {
+  // Where Git's date-ordered walk stands after a window's last commit, so the
+  // next window continues there instead of walking all of it again to --skip.
+  //
+  // Git keeps the commits it has found in a queue: newest commit date first
+  // and, for equal dates, first found first. It prints the head and queues
+  // those of its parents it had not found before. Given `queue` as its tips, a
+  // new Git starts with that same queue. It only lacks what the previous one
+  // had printed: with skewed or equal dates a parent can be printed before its
+  // child, and the child then brings it back. All parents of a printed commit
+  // are in `found`, so such repeats lead only to more repeats or to commits
+  // already queued. Dropping them leaves the order of one uninterrupted walk.
+  struct DateCursor {
+    explicit DateCursor(const QString& tip) : queue{tip}, found{tip} {}
+
+    // Moves past `records`, which Git printed next, and returns the new ones.
+    // Discard the cursor if Git's walk no longer follows the queue.
+    // Only object names are queued, because the queue becomes Git's input.
+    [[nodiscard]] std::optional<QList<HistoryCommit>> advance(const QList<HistoryCommit>& records) {
+      static const QRegularExpression objectName(QStringLiteral("^(?:[0-9a-f]{40}|[0-9a-f]{64})$"));
+      QList<HistoryCommit> fresh;
+      fresh.reserve(records.size());
+      for (const auto& record : records) {
+        const auto position = queue.indexOf(record.fullHash);
+        if (position < 0) {
+          if (found.contains(record.fullHash)) continue;
+          return std::nullopt;
+        }
+        queue.removeAt(position);
+        for (const auto& parent : record.parents) {
+          if (found.contains(parent)) continue;
+          if (!objectName.match(parent).hasMatch()) return std::nullopt;
+          found.insert(parent);
+          queue.append(parent);
+        }
+        fresh.append(record);
+      }
+      return fresh;
+    }
+
+    QStringList queue;    // found but not printed, in the order Git found them
+    QSet<QString> found;  // printed or queued
+  };
   struct Window {
     QString key;
     QString head;
     int start{};
     QList<HistoryCommit> commits;
     bool complete{};
+    std::optional<DateCursor> cursor;  // unless topological or complete
   };
   // A topological walk costs about the same for 5,000 commits as for 50;
   // date order streams, so its window only needs to save process launches.
   static constexpr int topologicalWindow = 5000;
   static constexpr int dateWindow = 2000;
   static constexpr qsizetype capacity = 4;
+  // Commits a cursor may remember, at most about 25 MB in all windows.
+  // Windows further down a longer history use --skip.
+  static constexpr qsizetype cursorCapacity = 100000;
   std::mutex mutex;
   QList<Window> windows;  // most recent first
   // First-commit dates by repository root and HEAD commit.
@@ -435,22 +514,7 @@ QList<HistoryItem> GitService::parseHistory(const QString& logText) {
 
 QList<HistoryCommit> GitService::parseHistoryPage(const QString& logText) {
   QList<HistoryCommit> history;
-  const auto records = logText.split(QChar(0x1e), Qt::SkipEmptyParts);
-  for (const auto& untrimmed : records) {
-    const auto record = untrimmed.trimmed();
-    if (record.isEmpty()) continue;
-    const auto fields = record.split(QChar(0x1f), Qt::KeepEmptyParts);
-    HistoryCommit commit;
-    commit.fullHash = fieldAt(fields, 0);
-    commit.hash = fieldAt(fields, 1);
-    commit.parents = fieldAt(fields, 2).split(u' ', Qt::SkipEmptyParts);
-    commit.title = fieldAt(fields, 3);
-    commit.author = fieldAt(fields, 4);
-    commit.email = fieldAt(fields, 5);
-    commit.date = gitDate(fieldAt(fields, 6));
-    commit.refs = splitRefs(fieldAt(fields, 7));
-    history.push_back(std::move(commit));
-  }
+  readHistoryRecords(logText, [&](HistoryCommit commit, qint64) { history.append(std::move(commit)); });
   return history;
 }
 
@@ -625,7 +689,7 @@ HistoryPage GitService::readHistoryPage(const QString& repositoryPath, const int
     return repositoryPath + u'\n' + anchor + (topo ? QStringLiteral("\ntopo") : QStringLiteral("\ndate"));
   };
   const auto slice = [&](const HistoryCache::Window& window, const QString& anchor) {
-    const auto offset = boundedSkip - window.start;
+    const qsizetype offset = boundedSkip - window.start;
     auto commits = window.commits.mid(offset, boundedLimit);
     const bool end = window.complete && offset + boundedLimit >= window.commits.size();
     return HistoryPage{std::move(commits), window.head, anchor, end};
@@ -633,13 +697,20 @@ HistoryPage GitService::readHistoryPage(const QString& repositoryPath, const int
   // Later pages of a snapshot come from memory without starting Git. A first
   // page (no snapshot yet) always reads fresh, so ref decorations reflect the
   // repository as it is now.
+  std::optional<HistoryCache::DateCursor> cursor;
+  QList<HistoryCommit> commits;
   if (!requestedAnchor.isEmpty()) {
     const auto key = keyFor(requestedAnchor);
     const std::scoped_lock lock(historyCache_->mutex);
     for (const auto& window : std::as_const(historyCache_->windows)) {
       if (window.key != key || boundedSkip < window.start) continue;
-      const auto offset = boundedSkip - window.start;
+      const qsizetype offset = boundedSkip - window.start;
       if (offset + boundedLimit <= window.commits.size() || window.complete) return slice(window, requestedAnchor);
+      // This window ends inside the page or right before it.
+      if (!cursor && window.cursor && offset <= window.commits.size()) {
+        cursor = window.cursor;
+        commits = window.commits.mid(offset);
+      }
     }
   }
 
@@ -676,14 +747,45 @@ HistoryPage GitService::readHistoryPage(const QString& repositoryPath, const int
   const bool topo = topological || tips.size() > 1;
   const auto key = keyFor(anchor);
   const auto size = std::max(boundedLimit, topo ? HistoryCache::topologicalWindow : HistoryCache::dateWindow);
-  QStringList arguments{QStringLiteral("log")};
-  if (topo) arguments.append(QStringLiteral("--topo-order"));
-  arguments.append({QStringLiteral("--skip=%1").arg(boundedSkip), QStringLiteral("-n"), QString::number(size),
-      QStringLiteral("--pretty=format:%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D%x1e"),
-      QStringLiteral("--stdin")});
-  const auto logText = runGit(root, arguments, {}, false, true, (tips.join(u'\n') + u'\n').toUtf8());
-  HistoryCache::Window window{key, head, boundedSkip, parseHistoryPage(logText), false};
-  window.complete = window.commits.size() < size;
+  const auto walk = [&](const QStringList& from, const int skipped) {
+    QStringList arguments{QStringLiteral("log")};
+    if (topo) arguments.append(QStringLiteral("--topo-order"));
+    arguments.append({QStringLiteral("--skip=%1").arg(skipped), QStringLiteral("-n"), QString::number(size),
+        QStringLiteral("--no-show-signature"), QStringLiteral("-z"), historyFormat,
+        QStringLiteral("--stdin"), QStringLiteral("--")});
+    return parseHistoryPage(runGit(root, arguments, {}, false, true, (from.join(u'\n') + u'\n').toUtf8()));
+  };
+  bool filled = false;
+  if (cursor) {
+    std::optional<QList<HistoryCommit>> next;
+    try {
+      // Without tips on its input Git would start at HEAD.
+      next = cursor->advance(cursor->queue.isEmpty() ? QList<HistoryCommit>{} : walk(cursor->queue, 0));
+    } catch (const ProcessError&) {
+      // Retry from the validated snapshot if a queued object disappeared.
+    }
+    if (next) {
+      commits.append(*next);
+      filled = cursor->queue.isEmpty() || commits.size() >= boundedLimit;
+    } else {
+      cursor.reset();
+    }
+  }
+  if (!filled) {
+    // The first window, a page without a window before it, or one that the
+    // continuation could not fill because it printed mostly repeats.
+    commits = walk(tips, boundedSkip);
+    // A partial continuation may already have consumed part of this page.
+    // Only build a new cursor from a walk whose entire prefix we know.
+    cursor.reset();
+    if (!topo && boundedSkip == 0 && !commits.isEmpty()) {
+      cursor.emplace(commits.constFirst().fullHash);
+      if (!cursor->advance(commits)) cursor.reset();
+    }
+  }
+  HistoryCache::Window window{key, head, boundedSkip, std::move(commits), false, {}};
+  window.complete = cursor ? cursor->queue.isEmpty() : window.commits.size() < size;
+  if (cursor && !window.complete && cursor->found.size() <= HistoryCache::cursorCapacity) window.cursor = std::move(cursor);
   auto page = slice(window, anchor);
   const std::scoped_lock lock(historyCache_->mutex);
   historyCache_->windows.removeIf([&](const HistoryCache::Window& existing) {
@@ -696,10 +798,10 @@ HistoryPage GitService::readHistoryPage(const QString& repositoryPath, const int
 
 GitService::SearchResult GitService::searchHistory(const QString& repositoryPath, const QString& query,
                                                   const bool allBranches, const QString& reference,
-                                                  const int limit) const {
+                                                  const int limit, const HistorySearchField field) const {
   const auto needle = query.trimmed();
-  if (needle.isEmpty()) return {};
-  const auto bounded = std::clamp(limit, 1, 1000);
+  if (needle.isEmpty() || field == HistorySearchField::branch) return {};
+  const auto bounded = std::clamp(limit, 1, historySearchMaximum);
   const auto root = runGit(repositoryPath,
                            {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")});
   QStringList scope;
@@ -718,20 +820,35 @@ GitService::SearchResult GitService::searchHistory(const QString& repositoryPath
       return {};
     scope.append(QStringLiteral("HEAD"));
   }
-  const auto format = QStringLiteral("--pretty=format:%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D%x1e");
   // Git ANDs --grep with --author, so message and author matches are two
-  // walks merged here. One more than the limit tells whether to truncate.
+  // walks merged here by commit time, the order Git walks in. Within a walk
+  // the time used never rises, so clock skew cannot reorder it: the matches
+  // for one limit are then the first matches for every higher limit.
+  struct Match {
+    HistoryCommit commit;
+    qint64 time{};
+  };
+  QList<Match> matches;
+  const auto collect = [&matches](const QString& logText) {
+    auto time = std::numeric_limits<qint64>::max();
+    readHistoryRecords(logText, [&](HistoryCommit commit, const qint64 committed) {
+      time = std::min(time, committed);
+      matches.append(Match{std::move(commit), time});
+    });
+  };
+  // One more than the limit tells whether to truncate.
   const auto walk = [&](const QString& filter) {
     QStringList arguments{QStringLiteral("log"), QStringLiteral("--regexp-ignore-case"), QStringLiteral("--fixed-strings"),
-                          filter + needle, QStringLiteral("-n"), QString::number(bounded + 1), format};
+                          filter + needle, QStringLiteral("-n"), QString::number(bounded + 1),
+                          QStringLiteral("--no-show-signature"), QStringLiteral("-z"), historyFormat};
     arguments.append(scope);
     arguments.append(QStringLiteral("--"));
-    return parseHistoryPage(runGit(root, arguments, {}, false, false));
+    collect(runGit(root, arguments, {}, false, false));
   };
-  QList<HistoryCommit> matches = walk(QStringLiteral("--grep="));
-  matches.append(walk(QStringLiteral("--author=")));
+  if (field == HistorySearchField::any || field == HistorySearchField::message) walk(QStringLiteral("--grep="));
+  if (field == HistorySearchField::any || field == HistorySearchField::author) walk(QStringLiteral("--author="));
   static const QRegularExpression hashPrefix(QStringLiteral("^[0-9a-fA-F]{4,64}$"));
-  if (hashPrefix.match(needle).hasMatch()) {
+  if ((field == HistorySearchField::any || field == HistorySearchField::hash) && hashPrefix.match(needle).hasMatch()) {
     const auto hash = runGitOrEmpty(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
                                            needle + QStringLiteral("^{commit}")});
     if (!hash.isEmpty()) {
@@ -755,20 +872,21 @@ GitService::SearchResult GitService::searchHistory(const QString& repositoryPath
         inScope = reachableFrom(QStringLiteral("HEAD"));
       }
       if (inScope) {
-        matches.append(parseHistoryPage(runGit(root, {QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("1"), format, hash, QStringLiteral("--")})));
+        collect(runGit(root, {QStringLiteral("log"), QStringLiteral("-n"), QStringLiteral("1"),
+                              QStringLiteral("--no-show-signature"), QStringLiteral("-z"), historyFormat, hash, QStringLiteral("--")}));
       }
     }
   }
-  std::stable_sort(matches.begin(), matches.end(), [](const HistoryCommit& left, const HistoryCommit& right) {
-    return left.date > right.date;
+  std::stable_sort(matches.begin(), matches.end(), [](const Match& left, const Match& right) {
+    return left.time > right.time;
   });
   QSet<QString> seen;
   SearchResult result;
-  for (auto& commit : matches) {
-    if (seen.contains(commit.fullHash)) continue;
-    seen.insert(commit.fullHash);
+  for (auto& match : matches) {
+    if (seen.contains(match.commit.fullHash)) continue;
+    seen.insert(match.commit.fullHash);
     if (result.commits.size() == bounded) { result.truncated = true; break; }
-    result.commits.append(std::move(commit));
+    result.commits.append(std::move(match.commit));
   }
   return result;
 }
@@ -815,7 +933,7 @@ BranchComparison GitService::compareBranches(const QString& repositoryPath, cons
   constexpr int limit = 500;
   const auto side = [&](const QString& include, const QString& exclude) {
     const auto text = runGit(root, {QStringLiteral("log"), QStringLiteral("-n"), QString::number(limit + 1),
-        QStringLiteral("--pretty=format:%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%D%x1e"),
+        QStringLiteral("--no-show-signature"), QStringLiteral("-z"), historyFormat,
         include, QStringLiteral("^") + exclude, QStringLiteral("--")});
     auto commits = parseHistoryPage(text);
     if (commits.size() > limit) {
@@ -854,7 +972,8 @@ QString GitService::readComparisonFileDiff(const QString& repositoryPath, const 
 }
 
 CommitDetail GitService::readCommitDetail(const QString& repositoryPath,
-                                          const QString& requestedHash) const {
+                                          const QString& requestedHash,
+                                          const int parentIndex) const {
   const auto root = runGit(repositoryPath,
                            {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")});
   const auto hash = assertCommitInRepository(root, requestedHash);
@@ -862,12 +981,13 @@ CommitDetail GitService::readCommitDetail(const QString& repositoryPath,
       root,
       {QStringLiteral("show"), QStringLiteral("--no-patch"),
        QStringLiteral(
-           "--format=%H%x1f%h%x1f%P%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%D"),
-       hash});
-  const auto fields = commitRecord.split(QChar(0x1f), Qt::KeepEmptyParts);
+           "--format=%H%x00%h%x00%P%x00%s%x00%b%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%D"),
+       QStringLiteral("--no-show-signature"), hash, QStringLiteral("--")});
+  const auto fields = commitRecord.split(QChar::Null, Qt::KeepEmptyParts);
   const auto fullHash = fieldAt(fields, 0);
   const auto parents = fieldAt(fields, 2).trimmed().split(u' ', Qt::SkipEmptyParts);
   const auto isRoot = parents.isEmpty();
+  const auto parent = comparedParent(parents, parentIndex);
 
   QStringList compareArguments;
   if (isRoot) {
@@ -875,8 +995,7 @@ CommitDetail GitService::readCommitDetail(const QString& repositoryPath,
                         QStringLiteral("-r"), QStringLiteral("--no-commit-id"),
                         QStringLiteral("-M"), fullHash};
   } else {
-    compareArguments = {QStringLiteral("diff"), QStringLiteral("-M"), parents.constFirst(),
-                        fullHash};
+    compareArguments = {QStringLiteral("diff"), QStringLiteral("-M"), parent, fullHash};
   }
 
   qsizetype totalAdded = 0;
@@ -907,12 +1026,14 @@ CommitDetail GitService::readCommitDetail(const QString& repositoryPath,
           std::move(files),
           totalAdded,
           totalRemoved,
-          isSigned};
+          isSigned,
+          parentIndex};
 }
 
 QString GitService::readCommitFileDiff(const QString& repositoryPath,
                                        const QString& requestedHash,
-                                       const QString& filePath) const {
+                                       const QString& filePath,
+                                       const int parentIndex) const {
   const auto root = runGit(repositoryPath,
                            {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")});
   const auto hash = assertCommitInRepository(root, requestedHash);
@@ -921,9 +1042,10 @@ QString GitService::readCommitFileDiff(const QString& repositoryPath,
 
   const auto parents = runGit(
                            root, {QStringLiteral("show"), QStringLiteral("--no-patch"),
-                                  QStringLiteral("--format=%P"), hash})
+                                  QStringLiteral("--format=%P"), QStringLiteral("--no-show-signature"), hash, QStringLiteral("--")})
                            .trimmed()
                            .split(u' ', Qt::SkipEmptyParts);
+  const auto parent = comparedParent(parents, parentIndex);
   QStringList arguments{QStringLiteral("-c"), QStringLiteral("core.quotepath=false")};
   if (parents.isEmpty()) {
     arguments.append({QStringLiteral("diff-tree"), QStringLiteral("--root"),
@@ -933,7 +1055,7 @@ QString GitService::readCommitFileDiff(const QString& repositoryPath,
   } else {
     arguments.append({QStringLiteral("diff"), QStringLiteral("-M"),
                       QStringLiteral("--no-ext-diff"), QStringLiteral("--unified=3"),
-                      parents.constFirst(), hash});
+                      parent, hash});
   }
   auto statsArguments = arguments;
   statsArguments.removeAll(QStringLiteral("-p"));
@@ -1000,9 +1122,10 @@ QString GitService::getFileDiff(const QString& repositoryPath, const QString& fi
   }
 }
 
-FilePreview GitService::readFilePreview(const QString& root, const QString& path, const QString& commit) const {
+FilePreview GitService::readFilePreview(const QString& root, const QString& path, const QString& commit,
+                                        const int parentIndex) const {
   FilePreview preview;
-  preview.diff = commit.isEmpty() ? getFileDiff(root, path) : readCommitFileDiff(root, commit, path);
+  preview.diff = commit.isEmpty() ? getFileDiff(root, path) : readCommitFileDiff(root, commit, path, parentIndex);
   const auto suffix = QFileInfo(path).suffix().toLower();
   if (!QStringList{QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("gif"),
       QStringLiteral("bmp"), QStringLiteral("webp")}.contains(suffix)) return preview;
@@ -1045,8 +1168,8 @@ FilePreview GitService::readFilePreview(const QString& root, const QString& path
       } else if (info.exists() || info.isSymLink()) unavailable = true;
     }
   } else {
-    const auto detail = readCommitDetail(root, commit);
-    if (!detail.parents.isEmpty()) before = detail.parents.first();
+    const auto detail = readCommitDetail(root, commit, parentIndex);
+    before = comparedParent(detail.parents, parentIndex);
     preview.after = blob(detail.fullHash, path);
     if (!before.isEmpty()) {
       for (const auto& record : numstatRecords(runGit(root, {QStringLiteral("diff"), QStringLiteral("-M"),

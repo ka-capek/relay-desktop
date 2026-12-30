@@ -4,6 +4,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSemaphore>
@@ -11,6 +12,11 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QScopeGuard>
+
+#include <atomic>
+#include <functional>
+#include <optional>
+#include <stdexcept>
 
 namespace {
 // Upper bound for one step that starts Git processes. Windows CI runs four
@@ -814,6 +820,142 @@ esac
     releaseSlow.release();
     QTRY_VERIFY_WITH_TIMEOUT(busy.size() >= 4, gitTimeoutMs);
     QCOMPARE(diffs.size(), 1);
+  }
+
+  void commitDetailsFollowTheChosenParent() {
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const auto repositoryPath = root.filePath(QStringLiteral("repository"));
+    QVERIFY(QDir().mkpath(repositoryPath));
+    initRepository(repositoryPath);
+    const auto git = [&repositoryPath](const QStringList& arguments) {
+      runGit(repositoryPath, QStringList{QStringLiteral("-c"), QStringLiteral("user.name=Test"), QStringLiteral("-c"),
+                                         QStringLiteral("user.email=test@example.test")} + arguments);
+    };
+    const auto commitFile = [&](const QString& name) {
+      writeFile(QDir(repositoryPath).filePath(name), name.toUtf8() + "\n");
+      git({QStringLiteral("add"), name});
+      git({QStringLiteral("commit"), QStringLiteral("-qm"), name});
+    };
+    commitFile(QStringLiteral("base.txt"));
+    git({QStringLiteral("switch"), QStringLiteral("-qc"), QStringLiteral("side")});
+    commitFile(QStringLiteral("side.txt"));
+    git({QStringLiteral("switch"), QStringLiteral("-q"), QStringLiteral("main")});
+    commitFile(QStringLiteral("main.txt"));
+    git({QStringLiteral("merge"), QStringLiteral("-q"), QStringLiteral("--no-ff"), QStringLiteral("-m"), QStringLiteral("Merge"), QStringLiteral("side")});
+
+    std::atomic_bool holdNext{true};
+    QSemaphore started;
+    QSemaphore release;
+    auto config = controllerConfig(root);
+    config.operationGate = [&](const QString& operation, const QString&) {
+      if (operation == QStringLiteral("commit-detail") && holdNext.exchange(false)) {
+        started.release();
+        release.acquire();
+      }
+    };
+    relay::RelayController controller(config);
+    controller.start();
+    QSignalSpy opened(&controller, &relay::RelayController::currentRepositoryChanged);
+    controller.openRepository(repositoryPath);
+    QVERIFY(opened.wait(gitTimeoutMs));
+    const auto merge = controller.currentRepository()->history.value(0).fullHash;
+
+    // Choosing the second parent overtakes the comparison with the first.
+    QSignalSpy details(&controller, &relay::RelayController::commitDetailReady);
+    QSignalSpy busy(&controller, &relay::RelayController::busyChanged);
+    const auto cleanup = qScopeGuard([&] { release.release(); });
+    controller.requestCommitDetail(merge);
+    QVERIFY(started.tryAcquire(1, gitTimeoutMs));
+    controller.requestCommitDetail(merge, 2);
+    QVERIFY(details.wait(gitTimeoutMs));
+    release.release();
+    QTRY_COMPARE_WITH_TIMEOUT(busy.size(), 4, gitTimeoutMs);
+    QCOMPARE(details.size(), 1);
+    const auto detail = details.constFirst().at(1).value<relay::CommitDetail>();
+    QCOMPARE(detail.fullHash, merge);
+    QCOMPARE(detail.parentIndex, 2);
+    QCOMPARE(detail.files.size(), 1);
+    QCOMPARE(detail.files.constFirst().path, QStringLiteral("main.txt"));
+
+    // Only the second parent lacks main.txt, and only the first side.txt.
+    QSignalSpy diffs(&controller, &relay::RelayController::commitFileDiffReady);
+    controller.requestCommitFileDiff(merge, QStringLiteral("main.txt"), 2);
+    QVERIFY(diffs.wait(gitTimeoutMs));
+    QVERIFY(diffs.takeFirst().at(3).toString().contains(QStringLiteral("+main.txt")));
+    controller.requestCommitFileDiff(merge, QStringLiteral("side.txt"));
+    QVERIFY(diffs.wait(gitTimeoutMs));
+    QVERIFY(diffs.takeFirst().at(3).toString().contains(QStringLiteral("+side.txt")));
+
+    QSignalSpy failures(&controller, &relay::RelayController::operationFailed);
+    controller.requestCommitDetail(merge, 3);
+    QVERIFY(failures.wait(gitTimeoutMs));
+    QCOMPARE(failures.constFirst().at(0).toString(), QStringLiteral("commit-detail"));
+    QCOMPARE(failures.constFirst().at(1).toString(), QStringLiteral("This commit has no parent 3."));
+    QCOMPARE(details.size(), 1);
+  }
+
+  void historySearchExpandsAndDropsStaleResults() {
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const auto repositoryPath = root.filePath(QStringLiteral("repository"));
+    const auto otherPath = root.filePath(QStringLiteral("other"));
+    for (const auto& path : {repositoryPath, otherPath}) {
+      QVERIFY(QDir().mkpath(path));
+      initRepository(path);
+    }
+    for (int index = 1; index <= 5; ++index)
+      runGit(repositoryPath, {QStringLiteral("-c"), QStringLiteral("user.name=Test"), QStringLiteral("-c"), QStringLiteral("user.email=test@example.test"),
+                              QStringLiteral("commit"), QStringLiteral("--allow-empty"), QStringLiteral("-qm"), QStringLiteral("Slow fix %1").arg(index)});
+
+    QSemaphore started;
+    QSemaphore release;
+    auto config = controllerConfig(root);
+    config.operationGate = [&](const QString& operation, const QString& key) {
+      if (operation == QStringLiteral("history-search") && key == QStringLiteral("slow")) {
+        started.release();
+        release.acquire();
+      }
+    };
+    relay::RelayController controller(config);
+    controller.start();
+    QSignalSpy opened(&controller, &relay::RelayController::currentRepositoryChanged);
+    controller.openRepository(repositoryPath);
+    QVERIFY(opened.wait(gitTimeoutMs));
+
+    QSignalSpy results(&controller, &relay::RelayController::historySearchReady);
+    for (const int limit : {2, 4, 5}) {
+      controller.searchHistory(QStringLiteral("fix"), {}, limit);
+      QVERIFY(results.wait(gitTimeoutMs));
+      const auto arguments = results.takeFirst();
+      const auto commits = arguments.at(2).value<QList<relay::HistoryCommit>>();
+      QCOMPARE(commits.size(), limit);
+      QCOMPARE(commits.constFirst().title, QStringLiteral("Slow fix 5"));
+      QCOMPARE(commits.constLast().title, QStringLiteral("Slow fix %1").arg(6 - limit));
+      QCOMPARE(arguments.at(3).toBool(), limit < 5);
+    }
+
+    // A newer search, another branch or another repository makes a running
+    // search obsolete.
+    const QList<std::function<void()>> newerRequests{
+        [&] { controller.searchHistory(QStringLiteral("fix")); },
+        [&] { controller.requestHistory(0, 50, {}, QStringLiteral("refs/heads/main")); },
+        [&] { controller.openRepository(otherPath); },
+    };
+    QSignalSpy busy(&controller, &relay::RelayController::busyChanged);
+    const auto cleanup = qScopeGuard([&] { release.release(); });
+    for (const auto& request : newerRequests) {
+      busy.clear();
+      controller.searchHistory(QStringLiteral("slow"));
+      QVERIFY(started.tryAcquire(1, gitTimeoutMs));
+      request();
+      QTRY_COMPARE_WITH_TIMEOUT(busy.size(), 3, gitTimeoutMs);
+      results.clear();
+      release.release();
+      QTRY_COMPARE_WITH_TIMEOUT(busy.size(), 4, gitTimeoutMs);
+      QVERIFY(results.isEmpty());
+    }
+    QCOMPARE(controller.currentRepository()->path, QFileInfo(otherPath).canonicalFilePath());
   }
 
   void persistsOrderingAndBindingsWithValidation() {

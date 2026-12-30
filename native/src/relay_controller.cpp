@@ -664,22 +664,27 @@ void RelayController::requestHistory(const int skip, const int limit, const QStr
                         }, [this, generation] { return generation == historyGeneration_; });
 }
 
-void RelayController::searchHistory(const QString& query, const QString& reference) {
+void RelayController::searchHistory(const QString& query, const QString& reference, const int limit,
+                                    const HistorySearchField field) {
   if (!currentRepository_ || query.trimmed().isEmpty()) return;
   const auto repositoryPath = currentRepository_->path;
   const auto generation = ++searchGeneration_;
   const auto git = git_;
+  const auto operationGate = config_.operationGate;
   const bool all = (state_.preferences.graphHistory && reference.isEmpty()) || reference == QStringLiteral("*");
   const auto scope = reference == QStringLiteral("*") ? QString{} : reference;
   runAsync<GitService::SearchResult>(QStringLiteral("history-search"),
-      [git, repositoryPath, query, all, scope] { return git->searchHistory(repositoryPath, query, all, scope); },
+      [git, operationGate, repositoryPath, query, all, scope, limit, field] {
+        invokeGate(operationGate, QStringLiteral("history-search"), query);
+        return git->searchHistory(repositoryPath, query, all, scope, limit, field);
+      },
       [this, generation, repositoryPath, query](GitService::SearchResult result) {
         if (generation != searchGeneration_ || !currentRepository_ || currentRepository_->path != repositoryPath) return;
         emit historySearchReady(repositoryPath, query, std::move(result.commits), result.truncated);
       }, [this, generation] { return generation == searchGeneration_; });
 }
 
-void RelayController::requestCommitDetail(const QString& hash) {
+void RelayController::requestCommitDetail(const QString& hash, const int parentIndex) {
   if (!currentRepository_ || hash.isEmpty()) return;
   const auto repositoryPath = currentRepository_->path;
   const auto generation = ++detailGeneration_;
@@ -688,9 +693,9 @@ void RelayController::requestCommitDetail(const QString& hash) {
   const auto git = git_;
   const auto operationGate = config_.operationGate;
   runAsync<CommitDetail>(QStringLiteral("commit-detail"),
-                         [git, operationGate, repositoryPath, hash] {
+                         [git, operationGate, repositoryPath, hash, parentIndex] {
                            invokeGate(operationGate, QStringLiteral("commit-detail"), hash);
-                           return git->readCommitDetail(repositoryPath, hash);
+                           return git->readCommitDetail(repositoryPath, hash, parentIndex);
                          },
                          [this, generation, repositoryPath](CommitDetail detail) {
                            if (generation != detailGeneration_ || !currentRepository_ ||
@@ -700,16 +705,16 @@ void RelayController::requestCommitDetail(const QString& hash) {
                          }, [this, generation] { return generation == detailGeneration_; });
 }
 
-void RelayController::requestCommitFileDiff(const QString& hash, const QString& filePath) {
+void RelayController::requestCommitFileDiff(const QString& hash, const QString& filePath, const int parentIndex) {
   if (!currentRepository_ || hash.isEmpty() || filePath.isEmpty()) return;
   const auto repositoryPath = currentRepository_->path;
   const auto generation = ++commitDiffGeneration_;
   const auto git = git_;
   const auto operationGate = config_.operationGate;
   runAsync<FilePreview>(QStringLiteral("commit-diff"),
-                    [git, operationGate, repositoryPath, hash, filePath] {
+                    [git, operationGate, repositoryPath, hash, filePath, parentIndex] {
                       invokeGate(operationGate, QStringLiteral("commit-diff"), filePath);
-                      return git->readFilePreview(repositoryPath, filePath, hash);
+                      return git->readFilePreview(repositoryPath, filePath, hash, parentIndex);
                     },
                     [this, generation, repositoryPath, hash, filePath](FilePreview preview) {
                       if (generation != commitDiffGeneration_ || !currentRepository_ ||

@@ -12,10 +12,12 @@
 #include <QThreadPool>
 #include <QtConcurrentRun>
 
-#include <functional>
 #include <atomic>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 namespace relay {
 
@@ -92,10 +94,14 @@ class RelayController final : public QObject {
   void closeRepository();
   void requestFileDiff(const QString& filePath);
   void requestHistory(int skip = 0, int limit = 50, const QString& anchor = {}, const QString& reference = {});
-  // Searches the whole history in the scope requestHistory would read.
-  void searchHistory(const QString& query, const QString& reference = {});
-  void requestCommitDetail(const QString& hash);
-  void requestCommitFileDiff(const QString& hash, const QString& filePath);
+  // Searches the whole history in the scope requestHistory would read. A
+  // higher limit answers with the same commits followed by further ones.
+  void searchHistory(const QString& query, const QString& reference = {}, int limit = historySearchLimit,
+                     relay::HistorySearchField field = HistorySearchField::any);
+  void cancelHistorySearch() { ++searchGeneration_; }
+  // parentIndex, counted from 1, is the parent a merge is compared with.
+  void requestCommitDetail(const QString& hash, int parentIndex = 1);
+  void requestCommitFileDiff(const QString& hash, const QString& filePath, int parentIndex = 1);
   void commit(const QStringList& files, const QString& summary, const QString& description,
               const QString& accountId = {}, const QString& coAuthors = {});
   void fetchOrigin(const QString& accountId = {}, bool allBranches = false);
